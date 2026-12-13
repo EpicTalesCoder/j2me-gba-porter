@@ -38,6 +38,10 @@ struct ViewportTransform {
         return srcHeight > gba_limits::kScreenHeight ? (srcHeight - gba_limits::kScreenHeight) : 0;
     }
 
+    gba_engine::Rect viewportRect() const {
+        return gba_engine::Rect{offsetX, offsetY, viewWidth, viewHeight};
+    }
+
     int mapX(int srcX) const;
     int mapY(int srcY) const;
     gba_engine::Rect mapRect(int srcX, int srcY, int srcW, int srcH) const;

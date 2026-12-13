@@ -76,6 +76,7 @@ int main() {
 
     gba_qa::verifyFloorDivAndFixedMath(qa);
     gba_qa::verifyByteReaderWriter(qa);
+    gba_qa::verifyUtf8EdgeCases(qa);
     gba_qa::verifyStaticPoolAndQueue(qa);
     gba_qa::verifyDisplayModesAndCpuBudget(qa);
     gba_qa::verifyInputAndQuickWheel(qa);

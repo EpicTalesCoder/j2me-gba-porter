@@ -70,7 +70,6 @@ std::array<bool, kBtnCount> g_suppressUntilRelease{};
 
 std::array<bool, kJ2meSlotCount> g_prevJ2me{};
 std::array<bool, kJ2meSlotCount> g_currJ2me{};
-int32_t g_wheelPulseKey = gba_engine::J2ME_KEY_NONE;
 RawGbaButtons g_lastRaw{};
 
 int j2meCodeToSlot(int32_t keyCode) {
@@ -129,7 +128,6 @@ void GbaInput::resetAllState() {
     g_suppressUntilRelease.fill(false);
     g_prevJ2me.fill(false);
     g_currJ2me.fill(false);
-    g_wheelPulseKey = gba_engine::J2ME_KEY_NONE;
     g_lastRaw = RawGbaButtons{};
     g_lastWheelOut = gba_engine::WheelOutput{};
     g_wheel.reset();
@@ -218,31 +216,16 @@ void GbaInput::update(const RawGbaButtons& raw) {
         }
     }
 
-    if (wOut.isOpen) {
-        // Gameplay keys remain cleared while Quick-Wheel owns D-pad + A/B.
-        // Emit any Quick-Wheel confirmed keycode for 1 clean frame.
-        if (wOut.confirmed) {
-            const int slot = j2meCodeToSlot(wOut.confirmedKeyCode);
-            if (slot >= 0) {
-                g_currJ2me[static_cast<size_t>(slot)] = true;
-                g_wheelPulseKey = wOut.confirmedKeyCode;
-            }
-        } else {
-            g_wheelPulseKey = gba_engine::J2ME_KEY_NONE;
+    // Emit any Quick-Wheel confirmed keycode (either via A while open, or shoulder release) for 1 clean frame.
+    if (wOut.confirmed) {
+        const int slot = j2meCodeToSlot(wOut.confirmedKeyCode);
+        if (slot >= 0) {
+            g_currJ2me[static_cast<size_t>(slot)] = true;
         }
-    } else {
-        // If confirmed on shoulder release, pulse that keycode for 1 clean frame
-        if (wOut.confirmed) {
-            const int slot = j2meCodeToSlot(wOut.confirmedKeyCode);
-            if (slot >= 0) {
-                g_currJ2me[static_cast<size_t>(slot)] = true;
-                g_wheelPulseKey = wOut.confirmedKeyCode;
-            }
-        } else {
-            g_wheelPulseKey = gba_engine::J2ME_KEY_NONE;
-        }
+    }
 
-        // Map standard GBA buttons -> J2ME gameplay keycodes
+    if (!wOut.isOpen) {
+        // Map standard GBA buttons -> J2ME gameplay keycodes (cleared while Quick-Wheel owns D-pad + A/B)
         mapGameplayButton(GbaButton::UP, gba_engine::J2ME_KEY_UP);
         mapGameplayButton(GbaButton::DOWN, gba_engine::J2ME_KEY_DOWN);
         mapGameplayButton(GbaButton::LEFT, gba_engine::J2ME_KEY_LEFT);

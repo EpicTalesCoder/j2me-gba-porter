@@ -1,18 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build & Verify GBA ROM (Butano C++20 + devkitARM) + Optional Host C++20 QA Tests
+# Build & Verify GBA ROM (Butano + devkitARM) + Optional Host C++20 QA Tests
 # Usage:
 #   ./build_and_verify_gba.sh [options] [project_dir] [test_cpp ...]
 #
-# Options:
-#   --host-tests       Run host C++20 (-DHOST_QA_TEST) unit QA tests without devkitARM/Butano
-#   --with-host-tests  Run host QA tests AND full GBA build/budget/mGBA verification
-#   --check-only       Verify DEVKITARM/BUTANO env, tools, and existing ELF/GBA budgets without building
-#   -h, --help         Show this help message
+# Verified against a real devkitARM (devkitpro/devkitarm docker image) + Butano 21.x build:
+#   - Butano's makefile writes <TARGET>.elf and <TARGET>.gba to the PROJECT ROOT (objects go to build/,
+#     map file to build/<TARGET>.map). The Butano template uses TARGET := $(notdir $(CURDIR)).
+#   - devkitARM gba_cart.ld section placement (arm-none-eabi-size -A):
+#       ROM   0x08000000 : .crt0 .init .text .fini .rodata .ctors .dtors .eh_frame (+ LMA copies of RAM data)
+#       IWRAM 0x03000000 : .iwram .bss .data .init_array .fini_array .iwram0-9 (stacks at the top: __sp_usr 0x03007F00)
+#       EWRAM 0x02000000 : .ewram .sbss (!) .pad  (Butano's BN_DATA_EWRAM_BSS / .sbss lives in EWRAM, not IWRAM)
 
 MODE="gba"
 WITH_HOST_TESTS=0
+USE_DOCKER=0
+DOCKER_IMAGE="${GBA_DOCKER_IMAGE:-devkitpro/devkitarm}"
+ALLOW_WARNINGS=0
+RUN_EMU=1
+SMOKE_FRAMES=120
 PROJ_DIR=""
 TEST_FILES=()
 
@@ -21,65 +28,89 @@ usage() {
 Usage: build_and_verify_gba.sh [options] [project_dir] [test_cpp ...]
 
 Options:
-  --host-tests       Run host C++20 unit QA tests (-DHOST_QA_TEST) without devkitARM
-  --with-host-tests  Run host QA tests first, then build and verify GBA ROM
-  --check-only       Check DEVKITARM/BUTANO environment, toolchain, and existing ELF/GBA budgets
-  -h, --help         Show this help message
+  --host-tests         Run host C++20 unit QA tests (-DHOST_QA_TEST) only; no devkitARM/Butano needed
+  --with-host-tests    Run host QA tests first, then build and verify the GBA ROM
+  --check-only         Check toolchain/Butano and budget-check an already built ELF/GBA (no build)
+  --docker[=IMAGE]     Run make/arm-none-eabi-size inside a devkitARM docker image
+                       (default IMAGE: devkitpro/devkitarm, or $GBA_DOCKER_IMAGE). Needs BUTANO or a
+                       LIBBUTANO path in the Makefile; project + Butano are bind-mounted at the same paths.
+  --allow-warnings     Do not fail when the compiler emits warnings in project sources
+  --frames N           mGBA smoke test: require N calls of bn::core::update() (default 120 = 2 s @ 60 Hz)
+  --no-emu             Skip the mGBA smoke test
+  -h, --help           Show this help message
 
-GBA Hardware Budgets Enforced:
-  IWRAM : <= 32768 bytes (32 KiB)
-  EWRAM : <= 262144 bytes (256 KiB)
-  ROM   : <= 33554432 bytes (32 MiB)
+Environment:
+  DEVKITPRO / DEVKITARM   devkitPro install (native mode), or WONDERFUL_TOOLCHAIN (Butano also supports it)
+  BUTANO                  Butano repository root (the dir containing butano/butano.mak)
+  MGBA                    Path to an mGBA executable (default: mgba, /usr/games/mgba, mgba-sdl, mgba-qt)
+
+GBA Hardware Budgets Enforced (from arm-none-eabi-size -A section addresses):
+  IWRAM : <= 32768 bytes (32 KiB, warn > 28 KiB: stacks live at the top of IWRAM)
+  EWRAM : <= 262144 bytes (256 KiB, warn > 240 KiB)
+  ROM   : <= 33554432 bytes (32 MiB, size of the .gba file)
 EOF
+}
+
+add_positional() {
+    if [ -z "$PROJ_DIR" ] && [ -d "$1" ]; then
+        PROJ_DIR="$1"
+    else
+        TEST_FILES+=("$1")
+    fi
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        --host-tests)
-            MODE="host_only"
-            shift
-            ;;
-        --with-host-tests)
-            WITH_HOST_TESTS=1
-            shift
-            ;;
-        --check-only)
-            MODE="check_only"
-            shift
-            ;;
+        -h|--help) usage; exit 0 ;;
+        --host-tests) MODE="host_only"; shift ;;
+        --with-host-tests) WITH_HOST_TESTS=1; shift ;;
+        --check-only) MODE="check_only"; shift ;;
+        --docker) USE_DOCKER=1; shift ;;
+        --docker=*) USE_DOCKER=1; DOCKER_IMAGE="${1#--docker=}"; shift ;;
+        --allow-warnings) ALLOW_WARNINGS=1; shift ;;
+        --no-emu) RUN_EMU=0; shift ;;
+        --frames)
+            [ $# -ge 2 ] || { echo "[ERROR] --frames needs a value" >&2; exit 1; }
+            SMOKE_FRAMES="$2"; shift 2 ;;
+        --frames=*) SMOKE_FRAMES="${1#--frames=}"; shift ;;
         --)
             shift
-            while [ $# -gt 0 ]; do
-                if [ -z "$PROJ_DIR" ] && [ -d "$1" ]; then
-                    PROJ_DIR="$1"
-                else
-                    TEST_FILES+=("$1")
-                fi
-                shift
-            done
+            while [ $# -gt 0 ]; do add_positional "$1"; shift; done
             ;;
         -*)
             echo "[ERROR] Unknown option: $1" >&2
             usage >&2
             exit 1
             ;;
-        *)
-            if [ -z "$PROJ_DIR" ] && [ -d "$1" ]; then
-                PROJ_DIR="$1"
-            else
-                TEST_FILES+=("$1")
-            fi
-            shift
-            ;;
+        *) add_positional "$1"; shift ;;
     esac
 done
 
+case "$SMOKE_FRAMES" in
+    ''|*[!0-9]*) echo "[ERROR] --frames must be a positive integer: $SMOKE_FRAMES" >&2; exit 1 ;;
+esac
+[ "$SMOKE_FRAMES" -ge 1 ] || SMOKE_FRAMES=1
+
+# Resolve test file paths before changing directory.
+if [ ${#TEST_FILES[@]} -gt 0 ]; then
+    for i in "${!TEST_FILES[@]}"; do
+        if [ -f "${TEST_FILES[$i]}" ]; then
+            TEST_FILES[$i]="$(cd "$(dirname "${TEST_FILES[$i]}")" && pwd -P)/$(basename "${TEST_FILES[$i]}")"
+        fi
+    done
+fi
+
 PROJ_DIR="${PROJ_DIR:-$(pwd)}"
 cd "$PROJ_DIR"
+PROJ_DIR="$(pwd -P)"
+
+TMP_FILES=()
+cleanup() {
+    if [ ${#TMP_FILES[@]} -gt 0 ]; then
+        rm -f "${TMP_FILES[@]}"
+    fi
+}
+trap cleanup EXIT
 
 cpu_jobs() {
     if command -v nproc >/dev/null 2>&1; then
@@ -91,38 +122,77 @@ cpu_jobs() {
     fi
 }
 
-check_gba_env() {
-    local missing=0
-    if [ -z "${DEVKITARM:-}" ]; then
-        echo "[ERROR] DEVKITARM environment variable is not set." >&2
-        echo "  Action: Install devkitPro / devkitARM and export:" >&2
-        echo "    export DEVKITPRO=/opt/devkitpro" >&2
-        echo "    export DEVKITARM=\$DEVKITPRO/devkitARM" >&2
-        echo "    export PATH=\"\$DEVKITARM/bin:\$DEVKITPRO/tools/bin:\$PATH\"" >&2
-        missing=1
-    elif [ ! -d "$DEVKITARM" ]; then
-        echo "[ERROR] DEVKITARM points to missing directory: $DEVKITARM" >&2
-        missing=1
-    fi
+# --- Makefile introspection ---------------------------------------------------------------------
 
-    if [ -z "${BUTANO:-}" ]; then
-        echo "[ERROR] BUTANO environment variable is not set." >&2
-        echo "  Action: Clone Butano (https://github.com/GValiente/butano) and export:" >&2
-        echo "    export BUTANO=/path/to/butano" >&2
-        missing=1
-    elif [ ! -d "$BUTANO/butano" ]; then
-        echo "[ERROR] BUTANO/butano directory not found under: $BUTANO" >&2
-        echo "  Action: Verify BUTANO points to the root of the Butano repository." >&2
-        missing=1
-    fi
+makefile_var() {
+    # Prints the raw value of `VAR := value` / `VAR = value` / `VAR ?= value` (first match, comments stripped).
+    [ -f Makefile ] || return 0
+    sed -n "s/^[[:space:]]*$1[[:space:]]*[:?]\{0,1\}=[[:space:]]*\([^#]*\).*/\1/p" Makefile | head -n1 | sed 's/[[:space:]]*$//'
+}
 
-    if [ "$missing" -ne 0 ]; then
-        echo "" >&2
-        echo "Tip: To run host C++20 QA unit tests without devkitARM/Butano, pass --host-tests." >&2
+find_target_name() {
+    local t
+    t="$(makefile_var TARGET)"
+    case "$t" in
+        '') ;;
+        '$(notdir $(CURDIR))') echo "$(basename "$PROJ_DIR")"; return 0 ;;
+        *'$('*) ;;
+        *) echo "$t"; return 0 ;;
+    esac
+    basename "$PROJ_DIR"
+}
+
+BUTANO_ROOT=""
+resolve_butano_root() {
+    # Butano repo root = parent of the dir holding butano.mak.
+    local lib
+    lib="$(makefile_var LIBBUTANO)"
+    if [ -n "${BUTANO:-}" ] && [ -f "$BUTANO/butano/butano.mak" ]; then
+        BUTANO_ROOT="$(cd "$BUTANO" && pwd -P)"
+    elif [ -n "$lib" ] && [[ "$lib" != *'$('* ]] && [ -f "$lib/butano.mak" ]; then
+        BUTANO_ROOT="$(cd "$lib/.." && pwd -P)"
+    elif [ -n "${LIBBUTANOABS:-}" ] && [ -f "$LIBBUTANOABS/butano.mak" ]; then
+        BUTANO_ROOT="$(cd "$LIBBUTANOABS/.." && pwd -P)"
+    fi
+}
+
+# --- Toolchain checks ---------------------------------------------------------------------------
+
+check_butano() {
+    resolve_butano_root
+    if [ -z "$BUTANO_ROOT" ]; then
+        echo "[ERROR] Butano not found." >&2
+        if [ -n "${BUTANO:-}" ]; then
+            echo "  BUTANO=$BUTANO does not contain butano/butano.mak (point it at the repository root)." >&2
+        else
+            echo "  Action: git clone https://github.com/GValiente/butano && export BUTANO=/path/to/butano" >&2
+        fi
         return 1
     fi
+    if grep -q '$(BUTANO)' Makefile 2>/dev/null && [ -z "${BUTANO:-}" ]; then
+        export BUTANO="$BUTANO_ROOT"
+    fi
+    echo "Butano: $BUTANO_ROOT"
+}
 
-    export PATH="$DEVKITARM/bin:${DEVKITPRO:-/opt/devkitpro}/tools/bin:$PATH"
+check_native_env() {
+    if [ -n "${DEVKITARM:-}" ]; then
+        if [ ! -d "$DEVKITARM" ]; then
+            echo "[ERROR] DEVKITARM points to missing directory: $DEVKITARM" >&2
+            return 1
+        fi
+        export DEVKITPRO="${DEVKITPRO:-$(dirname "$DEVKITARM")}"
+        export PATH="$DEVKITARM/bin:$DEVKITPRO/tools/bin:$PATH"
+    elif [ -n "${WONDERFUL_TOOLCHAIN:-}" ]; then
+        export PATH="$WONDERFUL_TOOLCHAIN/toolchain/gcc-arm-none-eabi/bin:$WONDERFUL_TOOLCHAIN/bin:$PATH"
+    else
+        echo "[ERROR] Neither DEVKITARM nor WONDERFUL_TOOLCHAIN is set." >&2
+        echo "  Action (devkitPro pacman): sudo dkp-pacman -S gba-dev, then:" >&2
+        echo "    export DEVKITPRO=/opt/devkitpro" >&2
+        echo "    export DEVKITARM=\$DEVKITPRO/devkitARM" >&2
+        echo "  Or build inside docker without installing anything: pass --docker (image devkitpro/devkitarm)." >&2
+        return 1
+    fi
 
     local tool
     for tool in arm-none-eabi-g++ arm-none-eabi-size make; do
@@ -131,14 +201,61 @@ check_gba_env() {
             return 1
         fi
     done
-
-    for tool in grit mmutil; do
+    for tool in grit mmutil gbafix; do
         if ! command -v "$tool" >/dev/null 2>&1; then
-            echo "[WARN] Optional/asset tool '$tool' not found on PATH (needed if graphics/ or audio/ assets are present)." >&2
+            echo "[WARN] devkitPro tool '$tool' not on PATH (Butano finds it via \$DEVKITPRO/tools/bin)." >&2
         fi
     done
-    return 0
+    local py_bin
+    py_bin="$(makefile_var PYTHON)"
+    py_bin="${py_bin:-python}"
+    if ! command -v "$py_bin" >/dev/null 2>&1; then
+        echo "[WARN] Makefile PYTHON interpreter '$py_bin' not found; Butano's asset tools need Python 3." >&2
+    fi
 }
+
+check_docker_env() {
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "[ERROR] --docker given but 'docker' is not installed." >&2
+        return 1
+    fi
+    if ! docker image inspect "$DOCKER_IMAGE" >/dev/null 2>&1; then
+        echo "Pulling $DOCKER_IMAGE ..."
+        docker pull "$DOCKER_IMAGE" >/dev/null
+    fi
+}
+
+check_gba_env() {
+    local rc=0
+    if [ "$USE_DOCKER" -eq 1 ]; then
+        check_docker_env || rc=1
+    else
+        check_native_env || rc=1
+    fi
+    check_butano || rc=1
+    if [ "$rc" -ne 0 ]; then
+        echo "" >&2
+        echo "Tip: To run host C++20 QA unit tests without devkitARM/Butano, pass --host-tests." >&2
+    fi
+    return "$rc"
+}
+
+# Runs a shell command with the devkitARM toolchain on PATH (natively or inside docker).
+tc_run() {
+    if [ "$USE_DOCKER" -eq 1 ]; then
+        local mounts=(-v "$PROJ_DIR:$PROJ_DIR")
+        if [ -n "$BUTANO_ROOT" ] && [[ "$BUTANO_ROOT/" != "$PROJ_DIR/"* ]]; then
+            mounts+=(-v "$BUTANO_ROOT:$BUTANO_ROOT")
+        fi
+        docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
+            -e BUTANO="$BUTANO_ROOT" "${mounts[@]}" -w "$PROJ_DIR" "$DOCKER_IMAGE" \
+            bash -c 'export PATH="$DEVKITARM/bin:$DEVKITPRO/tools/bin:$PATH"; '"$1"
+    else
+        bash -c "$1"
+    fi
+}
+
+# --- Host QA ------------------------------------------------------------------------------------
 
 run_host_tests() {
     echo "=== Running Host C++20 QA Unit Tests (-DHOST_QA_TEST) ==="
@@ -147,20 +264,26 @@ run_host_tests() {
         return 1
     fi
 
-    local discovered=("${TEST_FILES[@]}")
-    if [ ${#discovered[@]} -eq 0 ]; then
-        while IFS= read -r f; do
-            discovered+=("$f")
-        done < <(find . -maxdepth 4 -type f \( -path "./qa/test_*.cpp" -o -path "./src/qa/test_*.cpp" -o -path "./tests/test_*.cpp" -o -name "test_*_qa*.cpp" -o -name "test_gba_*.cpp" \) | sort)
+    local discovered=()
+    if [ ${#TEST_FILES[@]} -gt 0 ]; then
+        discovered=("${TEST_FILES[@]}")
+    else
+        local d f
+        for d in qa src/qa tests; do
+            [ -d "$d" ] || continue
+            while IFS= read -r f; do
+                discovered+=("$f")
+            done < <(find "$d" -maxdepth 2 -type f -name 'test_*.cpp' | sort)
+        done
     fi
 
     if [ ${#discovered[@]} -eq 0 ]; then
-        echo "[ERROR] No host QA test files found (expected qa/test_*.cpp or explicit test .cpp paths)." >&2
+        echo "[ERROR] No host QA test files found (expected qa/test_*.cpp, src/qa/test_*.cpp, tests/test_*.cpp or explicit paths)." >&2
         return 1
     fi
 
     local support_srcs=()
-    local dir
+    local dir s
     for dir in src/platform src/engine src/gba_platform src/gba_engine gba_platform gba_engine; do
         if [ -d "$dir" ]; then
             while IFS= read -r s; do
@@ -169,15 +292,24 @@ run_host_tests() {
         fi
     done
 
-    local inc_flags=(-I. -Isrc -Iresources)
-    for dir in src/platform src/engine gba_platform gba_engine qa src/qa; do
-        [ -d "$dir" ] && inc_flags+=("-I$dir")
+    local inc_flags=(-I. -Isrc)
+    for dir in src/platform src/engine src/gba_platform src/gba_engine gba_platform gba_engine qa src/qa; do
+        if [ -d "$dir" ]; then inc_flags+=("-I$dir"); fi
     done
 
+    # Mirror Butano's own warning set (butano/tools/codegen_options.mak) so host QA catches what the real
+    # build will reject. -Wuseless-cast is deliberately omitted: int32_t is `long` on arm-none-eabi but
+    # `int` on x86-64 hosts, so a cast that is required on GBA would be flagged as useless on the host.
+    local warn_flags=(-Wall -Wextra -Werror -Wpedantic -Wshadow -Wundef -Wunused-parameter
+        -Wmisleading-indentation -Wduplicated-cond -Wduplicated-branches -Wlogical-op
+        -Wnull-dereference -Wswitch-default -Wnon-virtual-dtor -Woverloaded-virtual)
+
+    local probe
+    probe="$(mktemp "${TMPDIR:-/tmp}/gba_san_probe.XXXXXX")"
+    TMP_FILES+=("$probe")
     local san_flags=()
-    if echo 'int main(){return 0;}' | g++ -x c++ -std=c++20 -fsanitize=address,undefined -o /tmp/.gba_san_probe - >/dev/null 2>&1; then
-        san_flags=(-fsanitize=address,undefined -fno-sanitize-recover=all)
-        rm -f /tmp/.gba_san_probe
+    if echo 'int main(){return 0;}' | g++ -x c++ -std=c++20 -fsanitize=address,undefined -o "$probe" - >/dev/null 2>&1; then
+        san_flags=("-fsanitize=address,undefined" -fno-sanitize-recover=all)
     fi
 
     local tcpp tbin
@@ -187,50 +319,40 @@ run_host_tests() {
             return 1
         fi
         echo "--- Compiling & Running: $tcpp ---"
-        tbin="/tmp/gba_host_qa_$(basename "$tcpp" .cpp)_$$"
+        tbin="$(mktemp "${TMPDIR:-/tmp}/gba_host_qa_$(basename "$tcpp" .cpp).XXXXXX")"
+        TMP_FILES+=("$tbin")
         g++ -std=c++20 -O1 -g -fno-omit-frame-pointer \
-            -fno-exceptions -fno-rtti -Wall -Wextra -Werror \
+            -fno-exceptions -fno-rtti "${warn_flags[@]}" \
             -DHOST_QA_TEST \
-            "${san_flags[@]}" \
+            ${san_flags[@]+"${san_flags[@]}"} \
             "${inc_flags[@]}" \
-            "$tcpp" "${support_srcs[@]}" \
+            "$tcpp" ${support_srcs[@]+"${support_srcs[@]}"} \
             -o "$tbin"
         ASAN_OPTIONS=detect_leaks=0 "$tbin"
-        rm -f "$tbin"
     done
     echo "Host C++20 QA unit tests PASSED!"
 }
 
-find_target_name() {
-    if [ -f "Makefile" ]; then
-        local t
-        t="$(sed -n 's/^[[:space:]]*TARGET[[:space:]]*:=[[:space:]]*\([^[:space:]#]*\).*/\1/p' Makefile | head -n1)"
-        if [ -n "$t" ] && [[ "$t" != *'$('* ]]; then
-            echo "$t"
-            return 0
-        fi
-    fi
-    basename "$PROJ_DIR"
-}
+# --- Budgets ------------------------------------------------------------------------------------
 
 enforce_gba_budgets() {
     local elf_file="$1"
     local gba_file="$2"
 
-    if [ ! -f "$elf_file" ]; then
-        echo "[ERROR] Built ELF not found: $elf_file" >&2
+    if [ -z "$elf_file" ] || [ ! -f "$elf_file" ]; then
+        echo "[ERROR] Built ELF not found: ${elf_file:-<none>}" >&2
         return 1
     fi
 
-    echo "=== Verifying GBA Hardware Memory Budgets ==="
-    if command -v arm-none-eabi-size >/dev/null 2>&1; then
-        arm-none-eabi-size "$elf_file"
-        arm-none-eabi-size -A "$elf_file"
-    fi
-
-    local size_out=""
-    if command -v arm-none-eabi-size >/dev/null 2>&1; then
-        size_out="$(arm-none-eabi-size -A "$elf_file")"
+    echo "=== Verifying GBA Hardware Memory Budgets ($elf_file) ==="
+    local size_out="" elf_q
+    elf_q="$(printf '%q' "$elf_file")"
+    if size_out="$(tc_run "arm-none-eabi-size -A $elf_q" 2>/dev/null)"; then
+        tc_run "arm-none-eabi-size $elf_q" || true
+        printf '%s\n' "$size_out" | grep -v '^\.debug' || true
+    else
+        size_out=""
+        echo "[WARN] arm-none-eabi-size unavailable; falling back to pure-Python ELF section parsing." >&2
     fi
 
     python3 - "$elf_file" "$gba_file" "$size_out" <<'PY'
@@ -241,59 +363,67 @@ import sys
 
 elf_path, gba_path, size_out = sys.argv[1], sys.argv[2], sys.argv[3]
 
-MAX_IWRAM = 32768      # 32 KiB
-MAX_EWRAM = 262144     # 256 KiB
-MAX_ROM   = 33554432   # 32 MiB
+MAX_IWRAM = 32768      # 32 KiB  (0x03000000-0x03007FFF)
+MAX_EWRAM = 262144     # 256 KiB (0x02000000-0x0203FFFF)
+MAX_ROM   = 33554432   # 32 MiB  (0x08000000-0x09FFFFFF)
+WARN_IWRAM = 28672     # leave >= 4 KiB for the user/IRQ stacks at the top of IWRAM
+WARN_EWRAM = 245760    # 240 KiB
 
 iwram_bytes = 0
 ewram_bytes = 0
 rom_sec_bytes = 0
+SKIP = {".comment", ".ARM.attributes", "Total"}
+
+def classify(sec, sz, addr):
+    global iwram_bytes, ewram_bytes, rom_sec_bytes
+    if 0x03000000 <= addr < 0x03008000:
+        iwram_bytes += sz
+    elif 0x02000000 <= addr < 0x02040000:
+        ewram_bytes += sz
+    elif 0x08000000 <= addr < 0x0A000000:
+        rom_sec_bytes += sz
+    else:
+        # Fallback by devkitARM gba_cart.ld section names if the VMA is unexpected.
+        low = sec.lower()
+        if low.startswith(".iwram") or low in (".data", ".bss", ".init_array", ".fini_array"):
+            iwram_bytes += sz
+        elif low.startswith(".ewram") or low in (".sbss", ".pad"):
+            ewram_bytes += sz
+        elif low in (".crt0", ".init", ".text", ".fini", ".rodata", ".ctors", ".dtors", ".eh_frame"):
+            rom_sec_bytes += sz
 
 if size_out.strip():
     for line in size_out.splitlines():
         m = re.match(r"^\s*(\S+)\s+(\d+)\s+(0x[0-9a-fA-F]+|\d+)\s*$", line)
         if not m:
             continue
-        sec, sz_s, addr_s = m.group(1), m.group(2), m.group(3)
-        sz = int(sz_s)
+        sec, sz, addr_s = m.group(1), int(m.group(2)), m.group(3)
         addr = int(addr_s, 16) if addr_s.startswith("0x") else int(addr_s)
-        if sz == 0 or sec.startswith(".debug") or sec in ("Total", ".comment", ".ARM.attributes"):
+        if sz == 0 or sec.startswith(".debug") or sec in SKIP:
             continue
-        if 0x03000000 <= addr < 0x03008000:
-            iwram_bytes += sz
-        elif 0x02000000 <= addr < 0x02040000:
-            ewram_bytes += sz
-        elif 0x08000000 <= addr < 0x0A000000:
-            rom_sec_bytes += sz
-        else:
-            # Fallback by common GBA/Butano section naming if VMA is unmapped/zero
-            low = sec.lower()
-            if "iwram" in low or low in (".data", ".bss", ".sbss"):
-                iwram_bytes += sz
-            elif "ewram" in low:
-                ewram_bytes += sz
-            elif low in (".crt0", ".text", ".rodata", ".init_array", ".fini_array"):
-                rom_sec_bytes += sz
+        classify(sec, sz, addr)
 else:
-    # Pure-Python ELF32 section header fallback
+    # Pure-Python ELF32 section header fallback (SHF_ALLOC sections only).
     data = open(elf_path, "rb").read()
     if data[:4] != b"\x7fELF" or data[4] != 1:
         raise SystemExit(f"[ERROR] {elf_path} is not a valid 32-bit ELF file")
     e_shoff = struct.unpack_from("<I", data, 32)[0]
-    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 46)
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 46)
+    str_off = struct.unpack_from("<I", data, e_shoff + e_shstrndx * e_shentsize + 16)[0]
     for i in range(e_shnum):
         off = e_shoff + i * e_shentsize
-        sh_type, sh_flags, sh_addr, _, sh_size = struct.unpack_from("<IIIII", data, off + 4)
+        sh_name, sh_type, sh_flags, sh_addr, _, sh_size = struct.unpack_from("<IIIIII", data, off)
         if not (sh_flags & 0x2) or sh_size == 0:  # SHF_ALLOC
             continue
-        if 0x03000000 <= sh_addr < 0x03008000:
-            iwram_bytes += sh_size
-        elif 0x02000000 <= sh_addr < 0x02040000:
-            ewram_bytes += sh_size
-        elif 0x08000000 <= sh_addr < 0x0A000000:
-            rom_sec_bytes += sh_size
+        name = data[str_off + sh_name:data.index(b"\0", str_off + sh_name)].decode("ascii", "replace")
+        classify(name, sh_size, sh_addr)
 
-rom_bytes = os.path.getsize(gba_path) if (gba_path and os.path.isfile(gba_path)) else rom_sec_bytes
+if gba_path and os.path.isfile(gba_path):
+    rom_bytes = os.path.getsize(gba_path)
+else:
+    # No .gba yet: ROM image = ROM sections + load images of initialised IWRAM/EWRAM data (approx.).
+    rom_bytes = rom_sec_bytes
+    print("[WARN] .gba not found; ROM size estimated from ELF ROM sections only.", file=sys.stderr)
 
 print(
     f"GBA Budget Summary:\n"
@@ -306,12 +436,14 @@ failed = False
 if iwram_bytes > MAX_IWRAM:
     print(f"[FAIL] IWRAM overflow: {iwram_bytes} > {MAX_IWRAM} bytes!", file=sys.stderr)
     failed = True
-elif iwram_bytes > 28672:
-    print(f"[WARN] IWRAM usage > 28 KiB ({iwram_bytes} bytes); < 4 KiB left for ARM7 stack.", file=sys.stderr)
+elif iwram_bytes > WARN_IWRAM:
+    print(f"[WARN] IWRAM static usage > 28 KiB ({iwram_bytes} bytes); < 4 KiB left for the ARM7 stacks.", file=sys.stderr)
 
 if ewram_bytes > MAX_EWRAM:
     print(f"[FAIL] EWRAM overflow: {ewram_bytes} > {MAX_EWRAM} bytes!", file=sys.stderr)
     failed = True
+elif ewram_bytes > WARN_EWRAM:
+    print(f"[WARN] EWRAM static usage > 240 KiB ({ewram_bytes} bytes).", file=sys.stderr)
 
 if rom_bytes > MAX_ROM:
     print(f"[FAIL] ROM overflow: {rom_bytes} > {MAX_ROM} bytes!", file=sys.stderr)
@@ -323,58 +455,176 @@ print("GBA hardware memory budget checks PASSED!")
 PY
 }
 
+# --- Emulator smoke test ------------------------------------------------------------------------
+
+find_emulator() {
+    local c
+    for c in "${MGBA:-}" mgba /usr/games/mgba mgba-sdl mgba-qt /usr/games/mgba-qt; do
+        [ -n "$c" ] || continue
+        if command -v "$c" >/dev/null 2>&1; then
+            command -v "$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_gdb() {
+    local c
+    for c in gdb-multiarch arm-none-eabi-gdb "${DEVKITARM:-/nonexistent}/bin/arm-none-eabi-gdb"; do
+        if command -v "$c" >/dev/null 2>&1; then
+            command -v "$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
 run_mgba_smoke() {
     local gba_file="$1"
-    if [ ! -f "$gba_file" ]; then
-        echo "[WARN] GBA ROM not found for mGBA smoke test: $gba_file" >&2
+    local elf_file="$2"
+    if [ -z "$gba_file" ] || [ ! -f "$gba_file" ]; then
+        echo "[WARN] GBA ROM not found for mGBA smoke test: ${gba_file:-<none>}" >&2
         return 0
     fi
 
-    local emu=""
-    if command -v mgba >/dev/null 2>&1; then
-        emu="mgba"
-    elif command -v mgba-qt >/dev/null 2>&1; then
-        emu="mgba-qt"
-    else
-        echo "[INFO] Neither 'mgba' nor 'mgba-qt' found on PATH; skipping emulator smoke test."
+    local emu gdb=""
+    if ! emu="$(find_emulator)"; then
+        echo "[INFO] mGBA not found (tried \$MGBA, mgba, /usr/games/mgba, mgba-sdl, mgba-qt); skipping emulator smoke test."
+        echo "       Ubuntu/Debian: sudo apt-get install mgba-sdl gdb-multiarch   (binary: /usr/games/mgba)"
         return 0
     fi
+    gdb="$(find_gdb || true)"
 
-    echo "=== Running Headless/Timed mGBA Smoke Test ($emu, 2.5s) ==="
-    python3 - "$emu" "$gba_file" <<'PY'
+    python3 - "$emu" "$gba_file" "$elf_file" "$gdb" "$SMOKE_FRAMES" <<'PY'
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import time
 
-emu, rom = sys.argv[1], sys.argv[2]
+emu, rom, elf, gdb, frames = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+GDB_PORT = 2345  # mGBA's fixed default GDB stub port for -g
+
 env = dict(os.environ)
 env.setdefault("SDL_VIDEODRIVER", "dummy")
 env.setdefault("SDL_AUDIODRIVER", "dummy")
 env.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-cmd = [emu, rom]
-if emu == "mgba-qt" and not env.get("DISPLAY") and shutil.which("xvfb-run"):
-    cmd = ["xvfb-run", "-a", emu, rom]
+def launch(extra):
+    cmd = [emu] + extra + [rom]
+    if "qt" in os.path.basename(emu) and not env.get("DISPLAY") and shutil.which("xvfb-run"):
+        cmd = ["xvfb-run", "-a"] + cmd
+    return subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, start_new_session=True)
 
-proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-try:
-    rc = proc.wait(timeout=2.5)
-    err = proc.stderr.read().decode("utf-8", errors="replace").strip()
-    if rc != 0:
-        raise SystemExit(f"[FAIL] {emu} exited early with code {rc}: {err}")
-    print(f"[WARN] {emu} exited cleanly before 2.5s timeout (rc=0)")
-except subprocess.TimeoutExpired:
-    proc.send_signal(signal.SIGTERM)
+def stop(proc):
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=4)
+        except Exception:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                pass
+            proc.wait(timeout=2)
+
+def port_busy(port):
+    # Never probe mGBA's stub with connect(): a stray connection desyncs its GDB packet stream
+    # ("Ignoring packet error") and the real gdb session then hangs. Read the LISTEN table instead.
+    hexport = f":{port:04X}"
+    found_table = False
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table) as f:
+                found_table = True
+                for line in f.readlines()[1:]:
+                    parts = line.split()
+                    if len(parts) > 3 and parts[1].endswith(hexport) and parts[3] == "0A":
+                        return True
+        except OSError:
+            pass
+    if not found_table:  # non-Linux host: bind test (fails if something already listens)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return False
+            except OSError:
+                return True
+    return False
+
+def timed_launch():
+    print(f"=== mGBA timed launch smoke test ({os.path.basename(emu)}, 3s alive check) ===")
+    proc = launch([])
     try:
-        rc = proc.wait(timeout=4)
+        rc = proc.wait(timeout=3)
+        err = proc.stderr.read().decode("utf-8", errors="replace").strip()
+        if rc != 0:
+            raise SystemExit(f"[FAIL] {emu} exited early with code {rc}: {err[-600:]}")
+        print(f"[WARN] {emu} exited cleanly before the 3s timeout (rc=0); boot not verified.")
     except subprocess.TimeoutExpired:
-        proc.kill()
-        rc = proc.wait(timeout=2)
-    print(f"mGBA 2.5s smoke test PASSED ({emu}, exit={rc})!")
+        stop(proc)
+        print("mGBA timed launch PASSED (emulator stayed alive 3s). Install gdb-multiarch for a frame-count check.")
+
+if not (gdb and elf and os.path.isfile(elf)):
+    timed_launch()
+    raise SystemExit(0)
+if port_busy(GDB_PORT):
+    print(f"[WARN] TCP port {GDB_PORT} busy; cannot use the mGBA GDB stub.", file=sys.stderr)
+    timed_launch()
+    raise SystemExit(0)
+
+# Frame-count smoke test: break on bn::core::update() (called once per VBlank frame by every Butano game)
+# and require it to be hit `frames` times. A hang, crash, or BN_ASSERT error screen never gets there.
+print(f"=== mGBA + GDB smoke test ({os.path.basename(emu)}): require {frames} x bn::core::update() ===")
+proc = launch(["-g"])
+deadline = time.time() + 10
+while time.time() < deadline and not port_busy(GDB_PORT):
+    if proc.poll() is not None:
+        err = proc.stderr.read().decode("utf-8", errors="replace").strip()
+        raise SystemExit(f"[FAIL] {emu} exited before opening its GDB stub (rc={proc.returncode}): {err[-600:]}")
+    time.sleep(0.1)
+if not port_busy(GDB_PORT):
+    stop(proc)
+    raise SystemExit(f"[FAIL] mGBA GDB stub did not open on port {GDB_PORT} within 10s")
+
+timeout = 15 + frames / 30.0
+cmd = [gdb, "-q", "-nx", "-batch", elf,
+       "-ex", "set pagination off", "-ex", "set confirm off",
+       "-ex", f"target remote 127.0.0.1:{GDB_PORT}",
+       "-ex", "break _ZN2bn4core6updateEv",
+       "-ex", f"ignore 1 {frames - 1}",
+       "-ex", "continue",
+       "-ex", "info breakpoints",
+       "-ex", "bt 4",
+       "-ex", "kill"]
+try:
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, timeout=timeout)
+    out = res.stdout
+except subprocess.TimeoutExpired:
+    stop(proc)
+    raise SystemExit(f"[FAIL] ROM did not reach {frames} frames of bn::core::update() within {timeout:.0f}s "
+                     f"(hang, crash or BN_ASSERT error screen). Debug: mgba -g {rom} + gdb-multiarch {elf}")
+finally:
+    stop(proc)
+
+if "Function \"_ZN2bn4core6updateEv\" not defined" in out or "No symbol table" in out:
+    print("[WARN] bn::core::update() symbol not found in ELF; frame-count check skipped.", file=sys.stderr)
+    timed_launch()
+    raise SystemExit(0)
+hit = f"already hit {frames} time" in out
+if not hit:
+    raise SystemExit(f"[FAIL] GDB smoke test did not confirm {frames} frames:\n{out[-1500:]}")
+print("\n".join(l for l in out.splitlines() if l.startswith("#")))
+print(f"mGBA smoke test PASSED: booted and ran {frames} frames ({frames / 60.0:.1f}s @ 60 Hz) without hang/crash.")
 PY
 }
+
+# --- Main ---------------------------------------------------------------------------------------
 
 if [ "$MODE" = "host_only" ]; then
     run_host_tests
@@ -385,20 +635,37 @@ if [ "$WITH_HOST_TESTS" -eq 1 ]; then
     run_host_tests
 fi
 
+if [ ! -f "Makefile" ] && [ "$MODE" != "check_only" ]; then
+    echo "[ERROR] No Makefile found in $PROJ_DIR (copy resources/Makefile.butano.tmpl to Makefile first)." >&2
+    exit 1
+fi
+
 check_gba_env
 
 TARGET_NAME="$(find_target_name)"
-ELF_FILE="${TARGET_NAME}.elf"
-GBA_FILE="${TARGET_NAME}.gba"
+ELF_FILE="$PROJ_DIR/${TARGET_NAME}.elf"
+GBA_FILE="$PROJ_DIR/${TARGET_NAME}.gba"
+
+newest_output() {
+    # Newest ./*.<ext> in the project root, ignoring multiboot (_mb) builds.
+    local f best=""
+    for f in ./*."$1"; do
+        [ -f "$f" ] || continue
+        case "$f" in *_mb."$1") continue ;; esac
+        if [ -z "$best" ] || [ "$f" -nt "$best" ]; then best="$f"; fi
+    done
+    echo "$best"
+}
+
+locate_outputs() {
+    # Butano writes <TARGET>.elf/.gba to the project root; fall back to the newest one if TARGET is computed.
+    if [ ! -f "$ELF_FILE" ]; then ELF_FILE="$(newest_output elf)"; fi
+    if [ ! -f "$GBA_FILE" ]; then GBA_FILE="$(newest_output gba)"; fi
+}
 
 if [ "$MODE" = "check_only" ]; then
     echo "=== Check-Only Mode: Toolchain Verified ==="
-    if [ ! -f "$ELF_FILE" ]; then
-        ELF_FILE="$(find . -maxdepth 2 -name '*.elf' | head -n1 || true)"
-    fi
-    if [ ! -f "$GBA_FILE" ]; then
-        GBA_FILE="$(find . -maxdepth 2 -name '*.gba' | head -n1 || true)"
-    fi
+    locate_outputs
     if [ -n "$ELF_FILE" ] && [ -f "$ELF_FILE" ]; then
         enforce_gba_budgets "$ELF_FILE" "$GBA_FILE"
     else
@@ -407,26 +674,42 @@ if [ "$MODE" = "check_only" ]; then
     exit 0
 fi
 
-if [ ! -f "Makefile" ]; then
-    echo "[ERROR] No Makefile found in $PROJ_DIR (copy resources/Makefile.butano.tmpl to Makefile first)." >&2
+JOBS="$(cpu_jobs)"
+BUILD_LOG="$(mktemp "${TMPDIR:-/tmp}/gba_build_log.XXXXXX")"
+TMP_FILES+=("$BUILD_LOG")
+echo "=== [1/3] Building Butano GBA ROM ($TARGET_NAME, -j$JOBS$( [ "$USE_DOCKER" -eq 1 ] && echo ", docker $DOCKER_IMAGE")) ==="
+if ! tc_run "make -j$JOBS" 2>&1 | tee "$BUILD_LOG"; then
+    echo "[FAIL] make failed (see errors above)." >&2
     exit 1
 fi
 
-JOBS="$(cpu_jobs)"
-echo "=== [1/3] Building Butano GBA ROM ($TARGET_NAME, -j$JOBS) ==="
-make -j"$JOBS"
+# Zero-warning gate for project code (warnings inside the Butano library itself are ignored).
+PROJECT_WARNINGS="$(grep -E ':[0-9]+:([0-9]+:)? warning:' "$BUILD_LOG" | grep -v -F "$BUTANO_ROOT/" | sort -u || true)"
+if [ -n "$PROJECT_WARNINGS" ]; then
+    echo "$PROJECT_WARNINGS" >&2
+    if [ "$ALLOW_WARNINGS" -eq 1 ]; then
+        echo "[WARN] $(printf '%s\n' "$PROJECT_WARNINGS" | wc -l) compiler warning(s) in project sources (--allow-warnings)." >&2
+    else
+        echo "[FAIL] Compiler warnings in project sources (fix them, or pass --allow-warnings)." >&2
+        exit 1
+    fi
+fi
 
-if [ ! -f "$ELF_FILE" ]; then
-    ELF_FILE="$(find . -maxdepth 2 -name '*.elf' | head -n1 || true)"
+locate_outputs
+if [ -z "$GBA_FILE" ] || [ ! -f "$GBA_FILE" ]; then
+    echo "[FAIL] make succeeded but no .gba was produced in $PROJ_DIR." >&2
+    exit 1
 fi
-if [ ! -f "$GBA_FILE" ]; then
-    GBA_FILE="$(find . -maxdepth 2 -name '*.gba' | head -n1 || true)"
-fi
+echo "ROM: $GBA_FILE"
 
 echo "=== [2/3] Enforcing GBA Hardware Memory Budgets ==="
 enforce_gba_budgets "$ELF_FILE" "$GBA_FILE"
 
 echo "=== [3/3] Emulator Smoke Verification ==="
-run_mgba_smoke "$GBA_FILE"
+if [ "$RUN_EMU" -eq 1 ]; then
+    run_mgba_smoke "$GBA_FILE" "$ELF_FILE"
+else
+    echo "[INFO] --no-emu: skipping mGBA smoke test."
+fi
 
 echo "ALL GBA BUILD & VERIFICATION CHECKS PASSED!"

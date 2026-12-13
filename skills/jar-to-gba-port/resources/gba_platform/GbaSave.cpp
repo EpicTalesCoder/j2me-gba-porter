@@ -12,6 +12,12 @@ namespace gba_platform {
 namespace {
 
 constexpr uint8_t kMagic[4] = {'J', 'G', 'B', '1'};
+
+#if defined(GBA_TARGET)
+// Butano exposes exactly 32KB of battery SRAM (bn_hw_sram_constants.h) and emits the "SRAM_V113" save-type
+// tag for emulators/flash carts automatically; the slot layout below must fit inside it.
+static_assert(static_cast<size_t>(bn::sram::size()) == GbaSave::kTotalSramBytes, "SRAM size mismatch");
+#endif
 constexpr size_t kChunkBytes = 128;
 
 #if !defined(GBA_TARGET)
@@ -27,11 +33,13 @@ void ensureHostSram() {
 #endif
 
 void rawSramRead(size_t offset, uint8_t* dst, size_t len) {
-    if (!dst || len == 0 || offset + len > GbaSave::kTotalSramBytes) {
+    if (!dst || len == 0 || offset > GbaSave::kTotalSramBytes || len > GbaSave::kTotalSramBytes - offset) {
         return;
     }
 #if defined(GBA_TARGET)
-    bn::sram::read_span_offset(bn::span<uint8_t>(dst, static_cast<int>(len)), static_cast<int>(offset));
+    // bn::sram::read_span_offset takes a NON-const span& -> it must be a named lvalue, not a temporary.
+    bn::span<uint8_t> dstSpan(dst, static_cast<int>(len));
+    bn::sram::read_span_offset(dstSpan, static_cast<int>(offset));
 #else
     ensureHostSram();
     std::memcpy(dst, g_hostSram.data() + offset, len);
@@ -39,11 +47,12 @@ void rawSramRead(size_t offset, uint8_t* dst, size_t len) {
 }
 
 void rawSramWrite(size_t offset, const uint8_t* src, size_t len) {
-    if (!src || len == 0 || offset + len > GbaSave::kTotalSramBytes) {
+    if (!src || len == 0 || offset > GbaSave::kTotalSramBytes || len > GbaSave::kTotalSramBytes - offset) {
         return;
     }
 #if defined(GBA_TARGET)
-    bn::sram::write_span_offset(bn::span<const uint8_t>(src, static_cast<int>(len)), static_cast<int>(offset));
+    const bn::span<const uint8_t> srcSpan(src, static_cast<int>(len));
+    bn::sram::write_span_offset(srcSpan, static_cast<int>(offset));
 #else
     ensureHostSram();
     std::memcpy(g_hostSram.data() + offset, src, len);
@@ -111,7 +120,8 @@ void GbaSave::init() {
 
 void GbaSave::eraseAll() {
 #if defined(GBA_TARGET)
-    bn::sram::clear(static_cast<int>(kTotalSramBytes));
+    // 0xFF matches erased flash/SRAM and the host simulation (bn::sram::clear would write 0x00).
+    bn::sram::set_bytes(0xFFu, static_cast<int>(kTotalSramBytes));
 #else
     g_hostSram.fill(0xFFu);
     g_hostSramInit = true;

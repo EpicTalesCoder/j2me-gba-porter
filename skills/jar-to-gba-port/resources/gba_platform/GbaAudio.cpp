@@ -60,7 +60,10 @@ void GbaAudio::playBgm(int trackId, int loopCount) {
     if (g_bank && g_bank->bgmTracks && static_cast<size_t>(trackId) < g_bank->bgmCount) {
         const bn::music_item* item = g_bank->bgmTracks[trackId];
         if (item) {
-            item->play(volumeQ12().toBnFixed(), loopCount != 0);
+            // J2ME Player.setLoopCount: -1 = forever, 1 = play once (default), N > 1 = N times.
+            // Butano music only supports once/forever, so N > 1 is approximated as forever.
+            const bool loop = loopCount < 0 || loopCount > 1;
+            item->play(volumeQ12().toBnFixed(), loop);
         }
     }
 #else
@@ -140,6 +143,13 @@ int GbaAudio::currentTrack() {
 }
 
 bool GbaAudio::isPlaying() {
+#if defined(GBA_TARGET)
+    // A play-once track ends on its own: resync with Butano so J2ME PlayerListener-style polling sees it.
+    if (g_playing && !g_paused && !bn::music::playing()) {
+        g_playing = false;
+        g_currentTrack = -1;
+    }
+#endif
     return g_playing;
 }
 

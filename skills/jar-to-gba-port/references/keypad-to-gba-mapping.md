@@ -18,7 +18,26 @@ Cấu hình mặc định trong `GbaKeyConfig` ([GbaInput.hpp](../resources/gba_
 | **Giữ L** | *(Chuyển vào `GbaQuickWheel`)* | — | Mở **Vòng Chọn Nhanh 8 hướng (`WheelLayoutMode::Radial8`)** cho kỹ năng / phím nóng (`'1'..'8'` hoặc slot tùy biến). |
 | **Giữ R** | *(Chuyển vào `GbaQuickWheel`)* | — | Mở **Bảng Phím Số 3×4 Đầy Đủ (`WheelLayoutMode::Keypad3x4`)** gồm 12 phím `'1'..'9'`, `'*'`, `'0'`, `'#'`. |
 
+> **Mã phím gốc phụ thuộc hãng máy:** MIDP chỉ chuẩn hóa `KEY_NUM0..KEY_NUM9 = 48..57`, `KEY_STAR = 42`, `KEY_POUND = 35`. Mã âm `-1..-7` (Up, Down, Left, Right, Fire, LSK, RSK) là quy ước Nokia/Sony Ericsson; Motorola thường dùng softkey `-21/-22` và Siemens/LG có bảng riêng. Trước khi dùng `GbaKeyConfig` mặc định, grep `keyPressed`/`getGameAction` trong `decompiled_java/src_vineflower/` để xác nhận mã thật mà game so sánh.
+
 > **Lưu ý cho game platformer/action dùng phím Lên để Nhảy:** Giữ nguyên D-pad Lên = `-1` như J2ME gốc nếu game không yêu cầu tách riêng nút Nhảy; nếu cần gán phím tắt khác cho `Start`/`Select`, chỉ cần chỉnh `GbaKeyConfig` truyền vào `GbaInput::init(cfg)`.
+
+---
+
+### Game dùng `getGameAction()` hoặc `GameCanvas.getKeyStates()`
+
+`KeyMask` trong [GbaTypes.hpp](../resources/gba_engine/GbaTypes.hpp) (`KEY_0 = 1<<0` … `KEY_RSK = 1<<18`) là bitmask riêng của kit, **không trùng** layout MIDP. Khi game gốc dùng game action, viết một hàm chuyển nhỏ từ `GbaInput` sang hằng MIDP:
+
+| MIDP | Giá trị `Canvas` game action | Bit `GameCanvas.getKeyStates()` | Nguồn từ `GbaInput` |
+| :--- | :--- | :--- | :--- |
+| `UP` / `UP_PRESSED` | `1` | `1 << 1` (`0x0002`) | `isJ2meKeyHeld(J2ME_KEY_UP)` hoặc phím `'2'` |
+| `LEFT` / `LEFT_PRESSED` | `2` | `1 << 2` (`0x0004`) | `J2ME_KEY_LEFT` hoặc `'4'` |
+| `RIGHT` / `RIGHT_PRESSED` | `5` | `1 << 5` (`0x0020`) | `J2ME_KEY_RIGHT` hoặc `'6'` |
+| `DOWN` / `DOWN_PRESSED` | `6` | `1 << 6` (`0x0040`) | `J2ME_KEY_DOWN` hoặc `'8'` |
+| `FIRE` / `FIRE_PRESSED` | `8` | `1 << 8` (`0x0100`) | `J2ME_KEY_FIRE` hoặc `'5'` |
+| `GAME_A`..`GAME_D` | `9`..`12` | `1 << 9`..`1 << 12` | Thường là `'1'`, `'3'`, `'7'`, `'9'` (Quick-Wheel) |
+
+`getKeyStates()` trả về trạng thái "đã nhấn từ lần gọi trước hoặc đang giữ" (latched), nên dùng `isJ2meKeyHeld()` OR `justPressedJ2meKey()` cho mỗi bit. `keyRepeated()` chỉ được gọi nếu game bật `hasRepeatEvents()`; auto-repeat của `GbaInput` theo `GbaKeyConfig::repeatDelayFrames` / `repeatRateFrames` (mặc định 14 / 5 frame).
 
 ---
 

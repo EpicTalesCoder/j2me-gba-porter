@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 // Detect GBA target automatically under devkitARM unless explicitly building host QA tests.
 #if !defined(HOST_QA_TEST) && (defined(GBA_TARGET) || defined(__GBA__) || defined(ARM7TDMI))
@@ -12,10 +13,15 @@
 #endif
 
 #if defined(GBA_TARGET)
+#include "bn_common.h"
 #include "bn_fixed.h"
-#define GBA_IWRAM_CODE __attribute__((section(".iwram"), long_call))
-#define GBA_EWRAM_DATA __attribute__((section(".ewram")))
-#define GBA_EWRAM_BSS  __attribute__((section(".sbss")))
+// Thin aliases over Butano's own section macros (bn_hw_common.h) so the section names always match the
+// active toolchain (devkitARM uses ".sbss" for EWRAM BSS, Wonderful Toolchain uses a different name).
+// GBA_IWRAM_CODE: put it on the declaration AND define the function in a `*.bn_iwram.cpp` file; Butano only
+// compiles those files as ARM code for IWRAM (see Butano FAQ "How can I generate ARM code in IWRAM?").
+#define GBA_IWRAM_CODE BN_CODE_IWRAM
+#define GBA_EWRAM_DATA BN_DATA_EWRAM
+#define GBA_EWRAM_BSS  BN_DATA_EWRAM_BSS
 #else
 #define GBA_IWRAM_CODE
 #define GBA_EWRAM_DATA
@@ -41,7 +47,7 @@ namespace gba_engine {
 /// Exact arithmetic right-shift equivalent to Java `v >> shift` (floor division by 2^shift),
 /// avoiding C++ negative integer division truncation toward zero (e.g. `-4 / 16 == 0` vs `-4 >> 4 == -1`).
 inline constexpr int floorDivPow2(int v, int shift) {
-    if (shift <= 0 || shift >= 30) {
+    if (shift <= 0 || shift >= 32) {
         return v;
     }
     const int64_t bias = (1LL << shift) - 1;
@@ -62,7 +68,8 @@ public:
     static constexpr int32_t kOne = 1 << kShift;
 
     constexpr FixedQ12() = default;
-    constexpr explicit FixedQ12(int v) : raw_(static_cast<int32_t>(v) << kShift) {}
+    constexpr explicit FixedQ12(int v)
+        : raw_(static_cast<int32_t>(static_cast<uint32_t>(v) << kShift)) {}
 
     static constexpr FixedQ12 fromRaw(int32_t raw) {
         FixedQ12 f;
@@ -78,21 +85,24 @@ public:
         if (den == 0) {
             return FixedQ12(0);
         }
-        return fromRaw(static_cast<int32_t>((static_cast<int64_t>(num) << kShift) / den));
+        return fromRaw(static_cast<int32_t>((static_cast<int64_t>(num) * kOne) / den));
     }
 
     constexpr int32_t raw() const { return raw_; }
-    constexpr int toInt() const { return static_cast<int>(raw_ / kOne); }
-    constexpr int floorInt() const { return floorDivPow2(static_cast<int>(raw_), kShift); }
+    constexpr int toInt() const { return raw_ / kOne; } // truncates toward zero like Java (int) cast
+    constexpr int floorInt() const { return floorDivPow2(raw_, kShift); }
 
     constexpr int roundInt() const {
-        return raw_ >= 0 ? static_cast<int>((raw_ + (kOne >> 1)) >> kShift)
-                         : -static_cast<int>(((-raw_) + (kOne >> 1)) >> kShift);
+        // Round half away from zero; computed in 64-bit so INT32_MIN / near-INT32_MAX raw values cannot overflow.
+        const int64_t r = raw_;
+        const int64_t half = kOne >> 1;
+        return static_cast<int>(r >= 0 ? ((r + half) >> kShift) : -((-r + half) >> kShift));
     }
 
-    constexpr FixedQ12 operator+(FixedQ12 o) const { return fromRaw(raw_ + o.raw_); }
-    constexpr FixedQ12 operator-(FixedQ12 o) const { return fromRaw(raw_ - o.raw_); }
-    constexpr FixedQ12 operator-() const { return fromRaw(-raw_); }
+    // Wrap-around like Java `int` (signed overflow is UB in C++).
+    constexpr FixedQ12 operator+(FixedQ12 o) const { return fromRaw(wrapAdd(raw_, o.raw_)); }
+    constexpr FixedQ12 operator-(FixedQ12 o) const { return fromRaw(wrapSub(raw_, o.raw_)); }
+    constexpr FixedQ12 operator-() const { return fromRaw(wrapSub(0, raw_)); }
 
     constexpr FixedQ12 operator*(FixedQ12 o) const {
         return fromRaw(static_cast<int32_t>((static_cast<int64_t>(raw_) * o.raw_) >> kShift));
@@ -102,11 +112,11 @@ public:
         if (o.raw_ == 0) {
             return FixedQ12(0);
         }
-        return fromRaw(static_cast<int32_t>((static_cast<int64_t>(raw_) << kShift) / o.raw_));
+        return fromRaw(static_cast<int32_t>((static_cast<int64_t>(raw_) * kOne) / o.raw_));
     }
 
-    constexpr FixedQ12& operator+=(FixedQ12 o) { raw_ += o.raw_; return *this; }
-    constexpr FixedQ12& operator-=(FixedQ12 o) { raw_ -= o.raw_; return *this; }
+    constexpr FixedQ12& operator+=(FixedQ12 o) { *this = *this + o; return *this; }
+    constexpr FixedQ12& operator-=(FixedQ12 o) { *this = *this - o; return *this; }
     constexpr FixedQ12& operator*=(FixedQ12 o) { *this = *this * o; return *this; }
     constexpr FixedQ12& operator/=(FixedQ12 o) { *this = *this / o; return *this; }
 
@@ -128,6 +138,13 @@ public:
 #endif
 
 private:
+    static constexpr int32_t wrapAdd(int32_t a, int32_t b) {
+        return static_cast<int32_t>(static_cast<uint32_t>(a) + static_cast<uint32_t>(b));
+    }
+    static constexpr int32_t wrapSub(int32_t a, int32_t b) {
+        return static_cast<int32_t>(static_cast<uint32_t>(a) - static_cast<uint32_t>(b));
+    }
+
     int32_t raw_ = 0;
 };
 
@@ -135,6 +152,9 @@ private:
 inline constexpr int lerpCoordRound(int prev, int curr, FixedQ12 alpha, bool valid = true, int snapThreshold = 96) {
     if (!valid || alpha.raw() >= FixedQ12::kOne - 4 || prev == curr) {
         return curr;
+    }
+    if (alpha.raw() <= 0) {
+        return prev;
     }
     const int64_t d = static_cast<int64_t>(curr) - static_cast<int64_t>(prev);
     if (d > snapThreshold || d < -snapThreshold) {
@@ -441,7 +461,125 @@ struct FixedU16String {
     }
 };
 
-/// Decodes Java Modified UTF-8 bytes into a fixed UTF-16 buffer. Returns number of char16_t units written.
+/// Freestanding C-string helpers (Butano links with -nodefaultlibs, omitting libc strlen/strcmp).
+/// Runtime branch uses volatile byte loads so GCC -O2 (-ftree-loop-distribute-patterns) cannot rewrite the loop
+/// back into a libc strlen()/strcmp() call.
+inline constexpr size_t cstrLen(const char* s) {
+    if (!s) {
+        return 0;
+    }
+    size_t n = 0;
+    if (std::is_constant_evaluated()) {
+        while (s[n] != '\0') {
+            ++n;
+        }
+    } else {
+        const volatile char* p = s;
+        while (p[n] != '\0') {
+            ++n;
+        }
+    }
+    return n;
+}
+
+inline constexpr bool cstrEquals(const char* a, const char* b) {
+    if (!a || !b) {
+        return false;
+    }
+    size_t i = 0;
+    if (std::is_constant_evaluated()) {
+        while (a[i] != '\0' && b[i] != '\0') {
+            if (a[i] != b[i]) {
+                return false;
+            }
+            ++i;
+        }
+        return a[i] == b[i];
+    }
+    const volatile char* pa = a;
+    const volatile char* pb = b;
+    while (true) {
+        const char ca = pa[i];
+        const char cb = pb[i];
+        if (ca != cb) {
+            return false;
+        }
+        if (ca == '\0') {
+            return true;
+        }
+        ++i;
+    }
+}
+
+/// Replacement character emitted for malformed UTF-8 / Modified UTF-8 input (same as Java's String decoder).
+/// GbaBitmapFont has no glyph for it and falls back to '?' when drawing.
+inline constexpr char16_t kUnicodeReplacementChar = u'\uFFFD';
+inline constexpr uint32_t kUtf8Invalid = 0xFFFFFFFFu;
+
+/// Strict UTF-8 decoder for one codepoint starting at data[pos] (Unicode 15 Table 3-7 well-formed sequences).
+/// Rejects overlong forms (C0/C1, E0 80..9F, F0 80..8F), UTF-16 surrogates (ED A0..BF) and > U+10FFFF (F4 90+, F5..FF).
+/// On error returns kUtf8Invalid and advances `pos` past the maximal ill-formed subpart (at least 1 byte, never
+/// past a byte that could start the next sequence), so callers emit exactly one U+FFFD per bad subpart.
+inline uint32_t decodeUtf8Codepoint(const uint8_t* data, size_t byteLen, size_t& pos) {
+    if (!data || pos >= byteLen) {
+        pos = byteLen;
+        return kUtf8Invalid;
+    }
+    const uint32_t b0 = data[pos];
+    if (b0 < 0x80u) {
+        ++pos;
+        return b0;
+    }
+    size_t need = 0;
+    uint32_t cp = 0;
+    uint32_t lo = 0x80u;
+    uint32_t hi = 0xBFu;
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        need = 1;
+        cp = b0 & 0x1Fu;
+    } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        need = 2;
+        cp = b0 & 0x0Fu;
+        if (b0 == 0xE0u) {
+            lo = 0xA0u;
+        } else if (b0 == 0xEDu) {
+            hi = 0x9Fu;
+        }
+    } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        need = 3;
+        cp = b0 & 0x07u;
+        if (b0 == 0xF0u) {
+            lo = 0x90u;
+        } else if (b0 == 0xF4u) {
+            hi = 0x8Fu;
+        }
+    } else {
+        ++pos; // stray continuation byte, C0/C1 or F5..FF
+        return kUtf8Invalid;
+    }
+    size_t i = pos + 1;
+    for (size_t k = 0; k < need; ++k, ++i) {
+        if (i >= byteLen) {
+            pos = byteLen; // truncated sequence at end of buffer
+            return kUtf8Invalid;
+        }
+        const uint32_t b = data[i];
+        if (b < lo || b > hi) {
+            pos = i; // do not swallow the offending byte: it may start a valid sequence
+            return kUtf8Invalid;
+        }
+        cp = (cp << 6) | (b & 0x3Fu);
+        lo = 0x80u;
+        hi = 0xBFu;
+    }
+    pos = i;
+    return cp;
+}
+
+/// Decodes Java Modified UTF-8 bytes (DataInputStream.readUTF payload) into a fixed UTF-16 buffer.
+/// Returns number of char16_t units written. Supplementary characters arrive as two 3-byte surrogates (CESU-8)
+/// and are passed through unchanged; U+0000 is encoded as C0 80. Malformed bytes (where Java would throw
+/// UTFDataFormatException) become U+FFFD.
 inline size_t decodeModifiedUtf8(const uint8_t* data, size_t byteLen, char16_t* out, size_t outCap) {
     if (!data || !out || outCap == 0) {
         return 0;
@@ -449,31 +587,32 @@ inline size_t decodeModifiedUtf8(const uint8_t* data, size_t byteLen, char16_t* 
     size_t i = 0;
     size_t outLen = 0;
     while (i < byteLen && outLen < outCap) {
-        const uint8_t b0 = data[i];
+        const uint32_t b0 = data[i];
         if ((b0 & 0x80u) == 0) {
             out[outLen++] = static_cast<char16_t>(b0);
             ++i;
         } else if ((b0 & 0xE0u) == 0xC0u) {
-            if (i + 1 >= byteLen) {
-                break;
+            if (i + 1 >= byteLen || (data[i + 1] & 0xC0u) != 0x80u) {
+                out[outLen++] = kUnicodeReplacementChar;
+                ++i;
+                continue;
             }
-            const uint8_t b1 = data[i + 1];
-            const char16_t ch = static_cast<char16_t>(((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu));
-            out[outLen++] = ch;
+            const uint32_t b1 = data[i + 1];
+            out[outLen++] = static_cast<char16_t>(((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu));
             i += 2;
         } else if ((b0 & 0xF0u) == 0xE0u) {
-            if (i + 2 >= byteLen) {
-                break;
+            if (i + 2 >= byteLen || (data[i + 1] & 0xC0u) != 0x80u || (data[i + 2] & 0xC0u) != 0x80u) {
+                out[outLen++] = kUnicodeReplacementChar;
+                ++i;
+                continue;
             }
-            const uint8_t b1 = data[i + 1];
-            const uint8_t b2 = data[i + 2];
-            const char16_t ch = static_cast<char16_t>(
-                ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu));
-            out[outLen++] = ch;
+            const uint32_t b1 = data[i + 1];
+            const uint32_t b2 = data[i + 2];
+            out[outLen++] = static_cast<char16_t>(((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu));
             i += 3;
         } else {
-            // Invalid or 4-byte sequence in Modified UTF-8: emit replacement and advance safely
-            out[outLen++] = u'?';
+            // Stray continuation byte or 4-byte lead (never valid in Modified UTF-8)
+            out[outLen++] = kUnicodeReplacementChar;
             ++i;
         }
     }
@@ -485,7 +624,7 @@ class ByteReader {
 public:
     ByteReader() = default;
     ByteReader(const uint8_t* data, size_t size)
-        : data_(data), size_(size), pos_(0) {}
+        : data_(data), size_(data ? size : 0), pos_(0) {}
 
     template <size_t N>
     explicit ByteReader(const std::array<uint8_t, N>& buf)
@@ -495,7 +634,7 @@ public:
     size_t remaining() const { return pos_ < size_ ? size_ - pos_ : 0; }
     size_t pos() const { return pos_; }
     void setPos(size_t p) { pos_ = p <= size_ ? p : size_; }
-    void skip(size_t n) { pos_ = (pos_ + n <= size_) ? (pos_ + n) : size_; }
+    void skip(size_t n) { pos_ = (n <= remaining()) ? (pos_ + n) : size_; }
 
     int8_t readByte() {
         if (pos_ >= size_) {
@@ -516,7 +655,7 @@ public:
     }
 
     int16_t readShort() {
-        if (pos_ + 2 > size_) {
+        if (remaining() < 2) {
             pos_ = size_;
             return 0;
         }
@@ -530,7 +669,7 @@ public:
     }
 
     int32_t readInt() {
-        if (pos_ + 4 > size_) {
+        if (remaining() < 4) {
             pos_ = size_;
             return 0;
         }
@@ -550,10 +689,10 @@ public:
 
     size_t readUTF(char16_t* dst, size_t dstCap) {
         uint16_t len = readUShort();
-        if (pos_ + len > size_) {
+        if (len > remaining()) {
             len = static_cast<uint16_t>(remaining());
         }
-        const size_t n = decodeModifiedUtf8(data_ + pos_, len, dst, dstCap);
+        const size_t n = len > 0 ? decodeModifiedUtf8(data_ + pos_, len, dst, dstCap) : 0;
         pos_ += len;
         return n;
     }
@@ -567,6 +706,9 @@ public:
     }
 
     size_t readBytes(uint8_t* dst, size_t len) {
+        if (!dst || len == 0) {
+            return 0;
+        }
         const size_t avail = remaining();
         const size_t n = len < avail ? len : avail;
         for (size_t i = 0; i < n; ++i) {
@@ -587,6 +729,11 @@ public:
         const size_t total = static_cast<size_t>(outRows) * static_cast<size_t>(outCols);
         size_t written = 0;
         for (size_t i = 0; i < total; ++i) {
+            if (remaining() < 2) {
+                // Truncated/corrupt table: stop instead of spinning up to 32767*32767 iterations.
+                pos_ = size_;
+                break;
+            }
             const int16_t val = readShort();
             if (dst && written < dstCapacity) {
                 dst[written++] = val;
@@ -605,7 +752,7 @@ private:
 class ByteWriterView {
 public:
     ByteWriterView(uint8_t* buf, size_t capacity)
-        : buf_(buf), cap_(capacity), pos_(0) {}
+        : buf_(buf), cap_(buf ? capacity : 0), pos_(0) {}
 
     bool overflow() const { return overflow_; }
     size_t size() const { return pos_; }
@@ -655,6 +802,10 @@ public:
     }
 
     void writeUTF(const char16_t* u16, size_t u16Len) {
+        if (!u16 && u16Len > 0) {
+            overflow_ = true;
+            return;
+        }
         // Compute Modified UTF-8 byte count first
         size_t utfLen = 0;
         for (size_t i = 0; i < u16Len; ++i) {

@@ -33,6 +33,8 @@ public:
 
     static void registerBank(const GbaAudioBank* bank);
 
+    /// loopCount follows J2ME Player.setLoopCount(): -1 = loop forever (default here), 1 = play once,
+    /// N > 1 = approximated as forever (Butano music has no repeat counter).
     static void playBgm(int trackId, int loopCount = -1);
     static void stopBgm();
     static void pauseAll();

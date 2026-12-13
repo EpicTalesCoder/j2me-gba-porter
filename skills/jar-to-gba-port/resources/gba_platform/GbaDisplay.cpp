@@ -4,7 +4,6 @@
 #if defined(GBA_TARGET)
 #include "bn_bg_palettes.h"
 #include "bn_color.h"
-#include "bn_core.h"
 #endif
 
 namespace gba_platform {
@@ -18,6 +17,13 @@ int clampInt(int v, int lo, int hi) {
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
+}
+
+int16_t sanitizeSourceDim(int dim, int fallback) {
+    if (dim <= 0) {
+        return static_cast<int16_t>(fallback);
+    }
+    return static_cast<int16_t>(dim > 32767 ? 32767 : dim);
 }
 
 void recomputeViewport() {
@@ -79,25 +85,31 @@ gba_engine::Rect ViewportTransform::mapRect(int srcX, int srcY, int srcW, int sr
     const int x0 = mapX(srcX);
     const int y0 = mapY(srcY);
     if (mode == ViewportMode::Fit) {
-        const int x1 = mapX(srcX + srcW);
-        const int y1 = mapY(srcY + srcH);
-        return gba_engine::Rect{x0, y0, x1 - x0, y1 - y0};
+        int mw = srcW > 0 ? (mapX(srcX + srcW) - x0) : 0;
+        int mh = srcH > 0 ? (mapY(srcY + srcH) - y0) : 0;
+        // Preserve visibility of 1px source rects when downscaling (e.g. 0.5x in 240x320 Fit).
+        if (srcW > 0 && mw < 1) {
+            mw = 1;
+        }
+        if (srcH > 0 && mh < 1) {
+            mh = 1;
+        }
+        return gba_engine::Rect{x0, y0, mw, mh};
     }
     return gba_engine::Rect{x0, y0, srcW, srcH};
 }
 
 bool ViewportTransform::isVisible(int srcX, int srcY, int srcW, int srcH) const {
     const gba_engine::Rect mapped = mapRect(srcX, srcY, srcW, srcH);
-    const gba_engine::Rect screen{0, 0, GbaDisplay::kScreenWidth, GbaDisplay::kScreenHeight};
-    return mapped.intersects(screen);
+    return mapped.intersects(viewportRect());
 }
 
 void GbaDisplay::init(int srcWidth, int srcHeight, ViewportMode mode) {
 #if defined(GBA_TARGET)
     bn::bg_palettes::set_transparent_color(bn::color(0, 0, 0));
 #endif
-    g_vp.srcWidth = static_cast<int16_t>(srcWidth > 0 ? srcWidth : kScreenWidth);
-    g_vp.srcHeight = static_cast<int16_t>(srcHeight > 0 ? srcHeight : kScreenHeight);
+    g_vp.srcWidth = sanitizeSourceDim(srcWidth, kScreenWidth);
+    g_vp.srcHeight = sanitizeSourceDim(srcHeight, kScreenHeight);
     g_vp.mode = mode;
     g_vp.camX = 0;
     g_vp.camY = 0;
@@ -118,8 +130,8 @@ void GbaDisplay::initPreset(J2meResolutionPreset preset, ViewportMode mode) {
 }
 
 void GbaDisplay::setSourceResolution(int srcWidth, int srcHeight) {
-    g_vp.srcWidth = static_cast<int16_t>(srcWidth > 0 ? srcWidth : kScreenWidth);
-    g_vp.srcHeight = static_cast<int16_t>(srcHeight > 0 ? srcHeight : kScreenHeight);
+    g_vp.srcWidth = sanitizeSourceDim(srcWidth, kScreenWidth);
+    g_vp.srcHeight = sanitizeSourceDim(srcHeight, kScreenHeight);
     recomputeViewport();
 }
 
@@ -165,8 +177,7 @@ const char* GbaDisplay::modeName(ViewportMode mode) {
 
 CpuBudgetStatus GbaDisplay::updateCpuBudget(int warnThresholdPct, int criticalThresholdPct) {
     const int32_t q12 = GbaPlatform::lastCpuUsageQ12();
-    const int pct = static_cast<int>((static_cast<int64_t>(q12) * 100 + (gba_engine::FixedQ12::kOne >> 1)) /
-                                     gba_engine::FixedQ12::kOne);
+    const int pct = GbaPlatform::lastCpuUsagePercent();
     g_cpu.lastUsageQ12 = q12;
     g_cpu.usagePercent = pct;
     g_cpu.warn = (pct >= warnThresholdPct);

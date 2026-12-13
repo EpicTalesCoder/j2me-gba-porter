@@ -1,7 +1,5 @@
 #include "gba_engine/GbaQuickWheel.hpp"
 
-#include <cstring>
-
 namespace gba_engine {
 
 namespace {
@@ -69,6 +67,9 @@ void GbaQuickWheel::reset() {
     hasSelected_ = false;
     confirmedThisOpen_ = false;
     cancelled_ = false;
+    waitShouldersReleased_ = false;
+    prevDirMask_ = 0;
+    dirStableFrames_ = 0;
 }
 
 void GbaQuickWheel::setLeftMode(WheelLayoutMode mode) {
@@ -130,47 +131,68 @@ int GbaQuickWheel::resolveRadialDirection(bool up, bool down, bool left, bool ri
 
 WheelOutput GbaQuickWheel::update(const WheelInputFrame& in) {
     WheelOutput out{};
+    const bool anyShoulder = in.lHeld || in.rHeld;
 
-    WheelTrigger desired = WheelTrigger::None;
-    if (in.lHeld && !in.rHeld) {
-        desired = WheelTrigger::LeftShoulder;
-    } else if (in.rHeld && !in.lHeld) {
-        desired = WheelTrigger::RightShoulder;
-    } else if (in.lHeld && in.rHeld) {
-        // Keep current trigger if already open; otherwise prefer RightShoulder (full keypad)
-        desired = (activeTrigger_ != WheelTrigger::None) ? activeTrigger_ : WheelTrigger::RightShoulder;
-    }
-
-    // Handle closing transition
-    if (activeTrigger_ != WheelTrigger::None && desired == WheelTrigger::None) {
-        if (confirmOnRelease_ && !cancelled_ && !confirmedThisOpen_ && hasSelected_) {
-            const WheelSlot& slot = getActiveSlotInfo(activeSlot_);
-            if (slot.enabled && slot.j2meKeyCode != J2ME_KEY_NONE) {
-                out.confirmed = true;
-                out.confirmedKeyCode = slot.j2meKeyCode;
+    if (activeTrigger_ != WheelTrigger::None) {
+        // The shoulder that opened the wheel owns it; releasing it closes (and confirms) the wheel.
+        const bool ownerHeld = (activeTrigger_ == WheelTrigger::LeftShoulder) ? in.lHeld : in.rHeld;
+        if (!ownerHeld) {
+            if (confirmOnRelease_ && !cancelled_ && !confirmedThisOpen_ && hasSelected_) {
+                const WheelSlot& slot = getActiveSlotInfo(activeSlot_);
+                if (slot.enabled && slot.j2meKeyCode != J2ME_KEY_NONE) {
+                    out.confirmed = true;
+                    out.confirmedKeyCode = slot.j2meKeyCode;
+                }
             }
+            out.justClosed = true;
+            out.activeSlot = activeSlot_;
+            reset();
+            // Other shoulder still down: do not open its layout until both shoulders are released.
+            waitShouldersReleased_ = anyShoulder;
+            return out;
         }
-        out.justClosed = true;
-        out.activeSlot = activeSlot_;
-        reset();
-        return out;
-    }
-
-    // Handle opening or switching trigger
-    if (desired != WheelTrigger::None && desired != activeTrigger_) {
+    } else {
+        if (waitShouldersReleased_) {
+            if (!anyShoulder) {
+                waitShouldersReleased_ = false;
+            }
+            return out;
+        }
+        WheelTrigger desired = WheelTrigger::None;
+        if (in.lHeld && in.rHeld) {
+            desired = WheelTrigger::RightShoulder; // simultaneous press -> full keypad
+        } else if (in.lHeld) {
+            desired = WheelTrigger::LeftShoulder;
+        } else if (in.rHeld) {
+            desired = WheelTrigger::RightShoulder;
+        }
+        if (desired == WheelTrigger::None) {
+            return out;
+        }
         activeTrigger_ = desired;
         hasSelected_ = false;
         confirmedThisOpen_ = false;
         cancelled_ = false;
+        prevDirMask_ = 0; // directions already held count as a fresh press on the opening frame
+        dirStableFrames_ = 0;
         activeSlot_ = (activeLayout() == WheelLayoutMode::Keypad3x4) ? 4 : -1;
         out.justOpened = true;
     }
 
-    if (activeTrigger_ == WheelTrigger::None) {
-        return out;
-    }
-
     out.isOpen = true;
+
+    // Direction press/release tracking (shared by cancel handling and Radial8 selection).
+    const uint8_t dirMask = static_cast<uint8_t>((in.upHeld ? 1u : 0u) | (in.downHeld ? 2u : 0u) |
+                                                 (in.leftHeld ? 4u : 0u) | (in.rightHeld ? 8u : 0u));
+    const bool newDirPress = (dirMask & static_cast<uint8_t>(~prevDirMask_)) != 0;
+    if (dirMask == prevDirMask_) {
+        if (dirStableFrames_ < 255u) {
+            ++dirStableFrames_;
+        }
+    } else {
+        dirStableFrames_ = 0;
+    }
+    prevDirMask_ = dirMask;
 
     if (in.bJustPressed) {
         cancelled_ = true;
@@ -183,9 +205,15 @@ WheelOutput GbaQuickWheel::update(const WheelInputFrame& in) {
     if (layout == WheelLayoutMode::Radial8) {
         const int dir = resolveRadialDirection(in.upHeld, in.downHeld, in.leftHeld, in.rightHeld);
         if (dir >= 0) {
-            activeSlot_ = dir;
-            hasSelected_ = true;
-            cancelled_ = false;
+            if (newDirPress) {
+                activeSlot_ = dir;
+                hasSelected_ = true;
+                cancelled_ = false;
+            } else if (!cancelled_ && dir != activeSlot_ && dirStableFrames_ >= kDiagonalReleaseGraceFrames) {
+                // Partial release held long enough (e.g. NE -> E on purpose): follow it.
+                activeSlot_ = dir;
+                hasSelected_ = true;
+            }
         }
     } else {
         // 3x4 J2ME phone keypad navigation

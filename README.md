@@ -1,6 +1,6 @@
 # j2me-gba-porter
 
-Plugin chuyên biệt cho việc port game **J2ME / Java `.jar`** và demake game **2D Mobile (`.apk` / `.ipa`)** sang **Game Boy Advance (`.gba` ROM)** bằng **Butano C++20 + devkitARM** (`-fno-exceptions -fno-rtti`, không cấp phát heap).
+Plugin chuyên biệt cho việc port game **J2ME / Java `.jar`** và demake game **2D Mobile (`.apk` / `.ipa`)** sang **Game Boy Advance (`.gba` ROM)** bằng **Butano + devkitARM** (mã nguồn tương thích C++20, biên dịch C++23 qua Butano với `-fno-exceptions -fno-rtti`, không cấp phát heap).
 
 ## Kiến Trúc Cốt Lõi: Modular Frontend -> Shared GBA Backend
 
@@ -9,7 +9,7 @@ Plugin chuyên biệt cho việc port game **J2ME / Java `.jar`** và demake gam
 ```text
   [.jar J2ME] ──► skills/jar-to-gba-port/ (Phase 1: Vineflower + CFR) ──┐
                                                                         ├──► Shared GBA Backend
-  [.apk/.ipa] ──► skills/mobile-2d-to-gba-demake/                       │    (Butano C++20, gba_platform/,
+  [.apk/.ipa] ──► skills/mobile-2d-to-gba-demake/                       │    (Butano, gba_platform/,
                   (inspect_mobile_pkg.sh + Feasibility Gate + Demake) ──┘     gba_engine/, grit, mmutil)
                                                                                   │
                                                                                   ▼
@@ -18,41 +18,41 @@ Plugin chuyên biệt cho việc port game **J2ME / Java `.jar`** và demake gam
 ```
 
 ### Điểm Nhấn Kỹ Thuật GBA
-- **Ngân sách phần cứng thực tế (`ARM7TDMI 16.78 MHz`, không FPU)**:
-  - Tuân thủ tuyệt đối `32KB IWRAM`, `256KB EWRAM`, `96KB VRAM` (`64KB BG` + `32KB OBJ`), `128` entry OAM và `32MB ROM`.
-  - Không dùng `new`/`malloc`, `std::vector`, `std::string`, ngoại lệ hay RTTI; dùng `StaticPool` cấp phát tĩnh và toán tử fixed-point (`bn::fixed` / `FixedQ12`).
+- **Ngân sách phần cứng thực tế (`ARM7TDMI 16.78 MHz`, không FPU, không `idiv`)**:
+  - Tuân thủ tuyệt đối `32 KB IWRAM`, `256 KB EWRAM`, `96 KB VRAM` (`64 KB BG` + `32 KB OBJ`), `128` entry OAM (`32` ma trận affine), `1 KB` Palette RAM và `32 MB ROM`.
+  - Không dùng `new`/`malloc`, `std::vector`, `std::string`, ngoại lệ hay RTTI; dùng `StaticPool` cấp phát tĩnh, đặt mảng lớn ở `BN_DATA_EWRAM`/`BN_DATA_EWRAM_BSS` và toán tử fixed-point (`bn::fixed` / `FixedQ12`).
 - **Đồ họa `240x160` PPU / Tile / OAM & `grit` 4bpp/8bpp**:
   - `GbaDisplay` hỗ trợ 3 chế độ hiển thị cho độ phân giải J2ME/mobile gốc (`128x160`, `176x208`, `240x320`): `Crop`, `PanCamera` và `Fit`, kèm cảnh báo tải CPU `bn::core::last_cpu_usage()`.
-  - `prepare_gba_assets.py` khôi phục PNG lỗi header/CRC, thu phóng tối đa `240x160`, lượng tử hóa 16 màu (`4bpp`) hoặc 256 màu (`8bpp`) với index 0 trong suốt, căn bội số 8px và xuất `.bmp` + `.json` cho `grit`.
+  - `prepare_gba_assets.py` khôi phục PNG lỗi header/CRC hoặc `.mid` ngụy trang, lượng tử hóa 4bpp (`15` màu + trong suốt) hoặc 8bpp (`255` + trong suốt) với index `0` trong suốt, tự pad sprite lên `bn::sprite_shape_size` hợp lệ (`--sprite-frame GLOB=WxH` cho sprite sheet), pad `regular_bg` lên bội số `256x256`, hỗ trợ `--resize-mode none|fit|crop` và xuất `.bmp` + `.json` cho Butano/`grit`.
 - **Font Bitmap Tiếng Việt Pre-baked (Không `.ttf` runtime)**:
-  - `gen_vn_font_gba.py` dựng trước glyph atlas `4bpp` (`.bmp` + `.json`) từ `ui.ttf` kèm bảng tra `GbaFontGlyphs.inc` hỗ trợ đầy đủ dấu tiếng Việt (`ăâêôơưđ` + 5 thanh) và ngắt dòng chuẩn khung `240x160`.
-- **Âm thanh Maxmod & Lưu trữ 32KB SRAM**:
-  - `GbaAudio` phát nhạc/SFX qua Maxmod (`.mod`/`.xm`/`.it` hoặc `.wav` mono 16kHz 8-bit sau chuyển đổi).
-  - `GbaSave` bọc 32KB SRAM với magic header, version và kiểm tra toàn vẹn CRC.
+  - `gen_vn_font_gba.py` dựng trước sprite atlas `4bpp` `8x16` mặc định (`vn_font.bmp` + `vn_font.json` -> `bn::sprite_items::vn_font`) từ `ui.ttf` kèm bảng tra `GbaFontGlyphs.inc` (`constexpr` trong ROM, 229 glyph ASCII + tiếng Việt NFC `ăâêôơưđ` + 5 thanh) và `GbaBitmapFont::wrapLines()` chuẩn khung `240x160`.
+- **Âm thanh Maxmod & Lưu trữ 32 KB SRAM**:
+  - `GbaAudio` phát nhạc/SFX qua Maxmod (`.mod`/`.xm`/`.it`/`.s3m` hoặc `.wav` PCM 8-bit mono không nén sau chuyển đổi, mặc định 16 kHz hoặc 22050 Hz).
+  - `GbaSave` chia 32 KB SRAM thành 4 slot × 8 KB (`recordId` 1..4) với magic header `"JGB1"`, version và kiểm tra toàn vẹn CRC16/CRC32.
 - **Ánh xạ Bàn phím Điện thoại bằng L/R Quick-Wheel**:
-  - `GbaInput` + `GbaQuickWheel` ánh xạ D-pad/A/B/Start/Select sang phím J2ME (`-1..-7`, `FIRE`), đồng thời giữ `L` hoặc `R` để mở bánh xe chọn nhanh `0..9`, `*`, `#` hoặc phím tắt kỹ năng.
+  - `GbaInput` + `GbaQuickWheel` ánh xạ D-pad/A/B/Start/Select sang phím J2ME (`-1..-7`, `FIRE`), đồng thời giữ `L` mở vòng chọn nhanh `Radial8` (`1..8`) và giữ `R` mở lưới bàn phím `Keypad3x4` (`0..9`, `*`, `#`).
 
 ## Cấu Trúc Gói (3 Skills)
 
 - **`skills/jar-to-gba-port/`** *(Primary Pipeline & Shared GBA Backend)*:
-  - Quy trình 5 giai đoạn từ `.jar` -> Decompile kép (**Vineflower + CFR**) -> Chuẩn hóa asset `grit`/Maxmod/Font tiếng Việt -> Runtime **Butano C++20** (`gba_platform/`, `gba_engine/`) -> Build `.gba`, kiểm tra `arm-none-eabi-size` và chạy thử **mGBA**.
+  - Quy trình 5 giai đoạn từ `.jar` -> Decompile kép (**Vineflower + CFR**) -> Chuẩn hóa asset `grit`/Maxmod/Font tiếng Việt -> Runtime **Butano** (`gba_platform/`, `gba_engine/`) -> Build `.gba` (hỗ trợ cả `--docker`), kiểm tra cảnh báo nguồn, đo ngân sách `arm-none-eabi-size -A` và chạy kiểm thử `mgba` (xác minh vòng lặp `bn::core::update()` qua GDB).
 - **`skills/gba-port-qa-debug/`** *(GBA QA & Debugging Playbook)*:
-  - Xử lý tràn `IWRAM`/`EWRAM`/`ROM`, cạn `OAM`/`VRAM`, quá tải CPU (`>100%`), xung đột bảng màu `grit` 4bpp/8bpp, rè âm thanh Maxmod, lỗi `SRAM` CRC, kẹt `Quick-Wheel`, cắt chữ tiếng Việt và chạy `HOST_QA_TEST` / `mgba` headless.
+  - Xử lý tràn `IWRAM`/`EWRAM`/`ROM`, cạn `OAM`/`VRAM`/affine matrix, quá tải CPU (`>100%`), xung đột bảng màu `grit` 4bpp/8bpp, rè âm thanh Maxmod, lỗi `SRAM` CRC, kẹt `Quick-Wheel`, cắt chữ tiếng Việt và chạy `HOST_QA_TEST` / `mgba` headless.
 - **`skills/mobile-2d-to-gba-demake/`** *(APK/IPA Frontend Extractor + Feasibility Gate)*:
-  - Chạy `inspect_mobile_pkg.sh` và áp dụng **Feasibility Gate** để từ chối sớm game 3D (OpenGL/Metal/Unity3D), IL2CPP/native `.so`/Swift bị strip, game thuần cảm ứng đa điểm hoặc phụ thuộc server.
-  - Với game 2D khả thi (Java/Kotlin 2D APK, Unity Mono `Assembly-CSharp.dll`, LÖVE2D/Lua, RPG Maker, Godot 2D), bóc tách logic/asset (`jadx`, `apktool`, `ilspycmd`, `unzip`), lập Demake Spec (cắt Ads/IAP/HD bloat, chuyển cảm ứng -> D-pad+A/B/L/R) rồi đẩy thẳng vào Shared GBA Backend của `jar-to-gba-port`.
+  - Chạy `inspect_mobile_pkg.sh` và áp dụng **Feasibility Gate** để từ chối sớm game 3D (Unreal, ≥3 mesh 3D), **IL2CPP không có `global-metadata.dat`**, native `.so`/Swift bị strip (trong khi **IL2CPP có `global-metadata.dat`**, Cocos2d-x C++/`.luac`/`.jsc`, Godot, Flutter, React Native/Hermes, GameMaker nhận **WARN**, cần xác nhận demake clean-room).
+  - Với game 2D khả thi (**PASS**: Java/Kotlin 2D / LibGDX DEX, Unity Mono `Assembly-CSharp.dll`, Cocos2d-x Lua/JS, LÖVE2D, RPG Maker MV/MZ, HTML5/Cordova), bóc tách logic/asset (`jadx`, `apktool`, `ilspycmd`, `unzip`), lập Demake Spec (cắt Ads/IAP/HD bloat, chuyển cảm ứng -> D-pad+A/B/L/R) rồi đẩy thẳng vào Shared GBA Backend của `jar-to-gba-port` qua `--raw-dir <work>/demake_assets`.
 
 ## Cài Đặt Nhanh (Antigravity / AI Agent)
 
 - **Cách 1 — Cài trọn bộ Plugin (Khuyên dùng cho Antigravity)**:
-  Copy thư mục `j2me-gba-porter/` vào `~/.gemini/config/plugins/j2me-gba-porter/` (hoặc chạy `./install.sh`). Plugin sẽ tự kích hoạt từ lượt chat tiếp theo.
+  Chạy `./install.sh` (tự sao chép vào `~/.gemini/config/plugins/j2me-gba-porter/` và lọc bỏ `.git`/`__pycache__`). Plugin tự kích hoạt từ lượt chat tiếp theo.
 - **Cách 2 — Chỉ cài 3 Skill (Dùng chung cho project hoặc agent hỗ trợ Agent Skills)**:
   Chạy `./install.sh --skills` (vào `~/.gemini/config/skills/`) hoặc `./install.sh --workspace /duong/dan/project` (vào `.agents/skills/`).
   *(Lưu ý giữ cả 3 thư mục `jar-to-gba-port`, `gba-port-qa-debug` và `mobile-2d-to-gba-demake` đặt cạnh nhau vì các skill tham chiếu chéo bằng đường dẫn tương đối `../jar-to-gba-port/...`).*
 
 ## Yêu Cầu Môi Trường Máy Đích
 
-- **GBA Toolchain**: `devkitARM` (`arm-none-eabi-g++`, `arm-none-eabi-size`), `grit`, `mmutil`, biến môi trường `DEVKITARM` và `BUTANO` (thư mục nguồn thư viện [Butano](https://github.com/GValiente/butano)).
-- **Kiểm thử & Giả lập**: `mgba` (hoặc `mgba-qt`), `g++` trên host (hỗ trợ C++20 cho `HOST_QA_TEST`).
-- **Decompile & Xử lý Asset**: Java JDK (`java` cho Vineflower/CFR), Python 3 + `Pillow`, `ffmpeg` hoặc `sox` (chuyển audio sang `.wav` 16kHz 8-bit).
-- **Frontend `.apk` / `.ipa` (tùy chọn cho `mobile-2d-to-gba-demake`)**: `unzip`, `apktool`, `jadx`, `ilspycmd` (nếu game là Unity Mono).
+- **GBA Toolchain**: **devkitPro `gba-dev`** (`DEVKITPRO`, `DEVKITARM`, `arm-none-eabi-g++`, `arm-none-eabi-size`, `grit`, `mmutil`, `gbafix`) — hoặc **Wonderful Toolchain** (`WONDERFUL_TOOLCHAIN`), hoặc dùng Docker `devkitpro/devkitarm` qua cờ `--docker` của `build_and_verify_gba.sh`; kèm biến môi trường `BUTANO` trỏ tới **thư mục gốc repo [Butano](https://github.com/GValiente/butano)** (chứa `butano/butano.mak`).
+- **Kiểm thử & Giả lập**: `mgba` (hoặc `mgba-qt`) + `gdb-multiarch` (cho kiểm thử đếm frame `bn::core::update()` tự động), `g++` trên host (hỗ trợ C++20 cho `--host-tests`).
+- **Decompile & Xử lý Asset**: Java JDK (`java` cho Vineflower/CFR), Python 3 + `Pillow`, `ffmpeg` hoặc `sox` (chuyển audio sang `.wav` mono 8-bit).
+- **Frontend `.apk` / `.ipa` (tùy chọn cho `mobile-2d-to-gba-demake`)**: `unzip`, `apktool`, `jadx`, `ilspycmd` (Unity Mono); tùy chọn cho mức WARN: `Il2CppDumper`, `gdre_tools`, `AssetRipper`.

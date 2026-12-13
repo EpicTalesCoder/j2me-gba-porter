@@ -1,13 +1,32 @@
 #!/usr/bin/env python3
 """
-Generate a pre-baked Vietnamese 4bpp bitmap font (.bmp + Butano sprite_tiles .json)
-from resources/ui.ttf AND emit src/gba_engine/GbaFontGlyphs.inc (static constexpr lookup table).
+Generate a pre-baked Vietnamese 4bpp bitmap font for Butano from resources/ui.ttf:
+
+  graphics/vn_font.bmp + graphics/vn_font.json   -> bn::sprite_items::vn_font (a vertical strip of
+                                                    8x16 glyph frames, like Butano's own
+                                                    common/graphics/common_variable_8x16_font)
+  src/gba_engine/GbaFontGlyphs.inc               -> sorted constexpr gba_engine::FontGlyph table
+                                                    (codepoint, tileIndex, advanceWidth, glyphWidth)
 
 Why offline pre-baking?
   GBA has a 16.78 MHz ARM7TDMI with no FPU and 256 KiB EWRAM; runtime FreeType/TTF
-  rasterization is infeasible. Pre-baking ASCII + full 134 Vietnamese precomposed glyphs
-  into 4bpp sprite tiles (8x16 by default, or 8x8 compact) gives O(log N) glyph lookup
-  with zero heap allocation and plugs directly into GbaBitmapFont::registerGlyphTable().
+  rasterization is infeasible. Pre-baking ASCII + all 134 Vietnamese precomposed letters
+  (a ă â e ê i o ô ơ u ư y with 5 tone marks + đ, upper and lower case) into 4bpp sprite frames
+  gives O(log N) glyph lookup with zero heap allocation.
+
+Butano rules honoured (butano/tools/butano_graphics_tool.py, bmp.py):
+  - json {"type": "sprite", "bpp_mode": "bpp_4", "height": <tile height>}: a sprite_item, which is what
+    GbaGraphics::drawSprite / GbaBitmapFont::drawChar take (GbaSpriteRef = const bn::sprite_item*);
+    tileIndex = graphics index of that sprite item.
+  - tile size must be a legal OBJ shape (8x8, 8x16, 16x16, 8x32, 16x32, ...).
+  - uncompressed 4bpp BMP, 40-byte header, 16-colour palette, index 0 = transparent (#FF00FF).
+
+Usage in game code (after `#include "gba_engine/GbaBitmapFont.hpp"`):
+  #include "bn_sprite_items_vn_font.h"
+  #include "gba_engine/GbaFontGlyphs.inc"
+  gba_engine::GbaBitmapFont::registerGlyphTable(kGbaFontGlyphs, kGbaFontGlyphCount, kGbaFontLineHeight);
+  gba_engine::GbaBitmapFont::setTileSize(kGbaFontTileWidth, kGbaFontTileHeight);
+  gba_engine::GbaBitmapFont::drawUtf8(gfx, &bn::sprite_items::vn_font, "Xin chào", x, y, LEFT | TOP);
 """
 
 from __future__ import annotations
@@ -32,36 +51,42 @@ except ImportError:
 
 TRANS_RGB = (255, 0, 255)  # #FF00FF transparent index 0
 
-VIETNAMESE_LOWER = (
-    "áàảãạ"
-    "ăắằẳẵặ"
-    "âấầẩẫậ"
-    "đ"
-    "éèẻẽẹ"
-    "êếềểễệ"
-    "íìỉĩị"
-    "óòỏõọ"
-    "ôốồổỗộ"
-    "ơớờởỡợ"
-    "úùủũụ"
-    "ưứừửữự"
-    "ýỳỷỹỵ"
-)
+# Legal Butano/GBA OBJ shapes (bn::sprite_shape_size).
+VALID_SPRITE_SHAPES = {
+    (8, 8), (16, 16), (32, 32), (64, 64),
+    (16, 8), (32, 8), (32, 16), (64, 32),
+    (8, 16), (8, 32), (16, 32), (32, 64),
+}
+
+VIETNAMESE_BASES = "aăâeêioôơuưy"
+TONE_MARKS = ("\u0301", "\u0300", "\u0309", "\u0303", "\u0323")  # sắc, huyền, hỏi, ngã, nặng
+
+
+def _build_vietnamese_lower() -> str:
+    """Base vowels with diacritics (ă â ê ô ơ ư), every tone-marked form, and đ (67 letters)."""
+    out = []
+    for base in VIETNAMESE_BASES:
+        if base not in "aeiouy":
+            out.append(base)  # ă â ê ô ơ ư themselves (plain a e i o u y are ASCII)
+        for tone in TONE_MARKS:
+            ch = unicodedata.normalize("NFC", base + tone)
+            if len(ch) != 1:
+                raise RuntimeError(f"No precomposed form for {base!r}+{tone!r}")
+            out.append(ch)
+    out.append("đ")
+    return "".join(out)
+
+
+VIETNAMESE_LOWER = _build_vietnamese_lower()
 VIETNAMESE_UPPER = VIETNAMESE_LOWER.upper()
+assert len(VIETNAMESE_LOWER) == 67 and len(VIETNAMESE_UPPER) == 67
+assert all(len(c) == 1 for c in VIETNAMESE_UPPER)
 
 
 def build_uppercase_fallback_map() -> list[tuple[int, int]]:
-    """Map uppercase Vietnamese accented codepoints to unaccented ASCII uppercase fallback."""
-    pairs: list[tuple[int, int]] = []
-    for ch in VIETNAMESE_UPPER:
-        cp = ord(ch)
-        if ch == "Đ":
-            fb = ord("D")
-        else:
-            decomp = unicodedata.normalize("NFD", ch)
-            base = next((c for c in decomp if not unicodedata.combining(c)), ch)
-            fb = ord(base) if ord(base) < 128 else ord("?")
-        pairs.append((cp, fb))
+    """Uppercase Vietnamese -> lowercase precomposed letter (keeps tone marks; same rule as
+    GbaBitmapFont::vietnameseFallback, used when --no-uppercase-accents omits the capitals)."""
+    pairs = [(ord(up), ord(lo)) for up, lo in zip(VIETNAMESE_UPPER, VIETNAMESE_LOWER)]
     pairs.sort(key=lambda item: item[0])
     return pairs
 
@@ -73,8 +98,6 @@ def build_charset(include_uppercase_accents: bool) -> list[int]:
     if include_uppercase_accents:
         for ch in VIETNAMESE_UPPER:
             cps.append(ord(ch))
-    else:
-        cps.append(ord("Đ"))
     return sorted(set(cps))
 
 
@@ -121,38 +144,63 @@ def write_4bpp_bmp(path: Path, width: int, height: int, indices: list[int], pale
     path.write_bytes(file_hdr + info_hdr + color_table + pixel_data)
 
 
+def glyph_vertical_extent(font: "ImageFont.FreeTypeFont", charset: list[int]) -> tuple[int, int]:
+    """(min top, max bottom) of all glyph boxes relative to the draw origin (ascender line)."""
+    tops = []
+    bottoms = []
+    for cp in charset:
+        ch = chr(cp)
+        if ch == " ":
+            continue
+        box = font.getbbox(ch)
+        if box is None:
+            continue
+        tops.append(box[1])
+        bottoms.append(box[3])
+    return (min(tops), max(bottoms)) if tops else (0, 0)
+
+
+def mask_signature(font: "ImageFont.FreeTypeFont", ch: str) -> Optional[tuple[tuple[int, int], bytes]]:
+    if not hasattr(font, "getmask"):
+        return None
+    mask = font.getmask(ch)
+    return (mask.size, bytes(mask))
+
+
 def render_glyph_tile(
     font: "ImageFont.FreeTypeFont",
     ch: str,
     tile_w: int,
     tile_h: int,
-    baseline_y: int,
+    y_off: int,
     shadow: bool,
-) -> tuple[list[int], int, int]:
-    """Render one character into a tile_w x tile_h 4bpp index buffer."""
-    canvas_w = max(tile_w * 2, 16)
-    canvas_h = max(tile_h * 2, 24)
+) -> tuple[list[int], int, int, bool]:
+    """Render one character into a tile_w x tile_h 4bpp index buffer.
+    Returns (indices, advance, visible width, clipped_vertically)."""
+    margin = tile_h  # render below a margin so ink above row 0 is detectable instead of silently lost
+    canvas_w = max(tile_w * 3, 32)
+    canvas_h = margin + max(tile_h * 3, 48)
     tmp = Image.new("L", (canvas_w, canvas_h), 0)
     draw = ImageDraw.Draw(tmp)
 
     bbox = draw.textbbox((0, 0), ch, font=font)
     raw_w = max(0, bbox[2] - bbox[0])
-    # Draw shifted so left edge starts at x=0 and font ascent aligns cleanly inside tile_h
-    x_off = -bbox[0]
-    y_off = baseline_y
-    draw.text((x_off, y_off), ch, fill=255, font=font)
+    # Shift so the left ink edge starts at x=0 and the tallest stacked diacritic stays inside the tile.
+    draw.text((-bbox[0], margin + y_off), ch, fill=255, font=font)
 
-    # Crop around expected tile region; shrink horizontally if glyph slightly exceeds tile_w (e.g. 'W')
+    ink = tmp.getbbox()
+    clipped = bool(ink) and (ink[1] < margin or ink[3] > margin + tile_h)
+
+    # Squeeze horizontally if the glyph is wider than the tile (e.g. 'W', 'M' at large sizes).
     crop_w = max(tile_w, raw_w)
-    glyph_crop = tmp.crop((0, 0, crop_w, tile_h))
+    glyph_crop = tmp.crop((0, margin, crop_w, margin + tile_h))
     if crop_w > tile_w:
         glyph_crop = glyph_crop.resize((tile_w, tile_h), Image.Resampling.BILINEAR)
         vis_w = tile_w
     else:
         vis_w = raw_w
 
-    get_pix = glyph_crop.get_flattened_data if hasattr(glyph_crop, "get_flattened_data") else glyph_crop.getdata
-    pix = list(get_pix())
+    pix = glyph_crop.tobytes()
     tile = [0] * (tile_w * tile_h)
     for y in range(tile_h):
         for x in range(tile_w):
@@ -171,11 +219,11 @@ def render_glyph_tile(
 
     if ch == " ":
         advance = max(3, tile_w // 2)
-        vis_w = advance
+        vis_w = 0
     else:
         advance = min(tile_w, max(2, vis_w + 1))
 
-    return tile, advance, vis_w
+    return tile, advance, vis_w, clipped
 
 
 def format_glyph_inc(
@@ -186,12 +234,18 @@ def format_glyph_inc(
     line_h: int,
     bmp_rel_name: str,
 ) -> str:
+    sprite_name = Path(bmp_rel_name).stem
     lines: list[str] = [
-        "// Auto-generated by resources/gen_vn_font_gba.py — DO NOT EDIT MANUALLY.",
-        f"// Atlas: {bmp_rel_name} ({tile_w}x{tile_h} 4bpp sprite_tiles, {len(entries)} glyphs)",
-        "// Include after \"gba_engine/GbaBitmapFont.hpp\" to register via:",
+        "// Auto-generated by resources/gen_vn_font_gba.py - DO NOT EDIT MANUALLY.",
+        f"// Atlas: graphics/{bmp_rel_name} -> bn::sprite_items::{sprite_name} "
+        f"({tile_w}x{tile_h} 4bpp frames, {len(entries)} glyphs; tileIndex = sprite graphics index)",
+        "// Include after \"gba_engine/GbaBitmapFont.hpp\" (one translation unit) and register via:",
         "//   gba_engine::GbaBitmapFont::registerGlyphTable(kGbaFontGlyphs, kGbaFontGlyphCount, kGbaFontLineHeight);",
-        "// Or define GBA_FONT_GLYPHS_STANDALONE before including without GbaBitmapFont.hpp.",
+        "//   gba_engine::GbaBitmapFont::setTileSize(kGbaFontTileWidth, kGbaFontTileHeight);",
+        "// Or define GBA_FONT_GLYPHS_STANDALONE before including it without GbaBitmapFont.hpp.",
+        "",
+        "#include <cstddef>",
+        "#include <cstdint>",
         "",
         "#ifdef GBA_FONT_GLYPHS_STANDALONE",
         "namespace gba_engine {",
@@ -199,6 +253,7 @@ def format_glyph_inc(
         "    char16_t codepoint = 0;",
         "    std::uint16_t tileIndex = 0;",
         "    std::uint8_t advanceWidth = 6;",
+        "    std::uint8_t glyphWidth = 6;",
         "};",
         "} // namespace gba_engine",
         "#endif",
@@ -213,16 +268,28 @@ def format_glyph_inc(
         f"static constexpr int kGbaFontLineHeight = {line_h};",
         f"static constexpr std::size_t kGbaFontGlyphCount = {len(entries)}u;",
         "",
+        "// Sorted by codepoint (binary-searched by GbaBitmapFont). Fields: codepoint, tileIndex, advanceWidth, glyphWidth.",
         "static constexpr gba_engine::FontGlyph kGbaFontGlyphs[] = {",
     ]
 
-    for cp, tile_idx, adv, _vis_w in entries:
+    for cp, tile_idx, adv, vis_w in entries:
         ch = chr(cp)
-        safe_comment = ch if (0x20 <= cp <= 0x7E and ch != "\\") else f"U+{cp:04X}"
-        lines.append(f"    {{ static_cast<char16_t>(0x{cp:04X}u), {tile_idx:3d}u, {adv:2d}u }}, // {safe_comment}")
+        if 0x21 <= cp <= 0x7E and ch != "\\":
+            comment = ch
+        elif cp == 0x20:
+            comment = "space"
+        elif cp > 0x7E:
+            comment = f"{ch} U+{cp:04X}"
+        else:
+            comment = f"U+{cp:04X}"
+        lines.append(
+            f"    {{ static_cast<char16_t>(0x{cp:04X}u), {tile_idx:3d}u, {adv:2d}u, {vis_w:2d}u }}, // {comment}"
+        )
 
     lines.append("};")
+    lines.append("static_assert(sizeof(kGbaFontGlyphs) / sizeof(kGbaFontGlyphs[0]) == kGbaFontGlyphCount);")
     lines.append("")
+    lines.append("// Uppercase Vietnamese -> lowercase precomposed (tone marks kept), mirrors GbaBitmapFont::vietnameseFallback.")
     lines.append(f"static constexpr std::size_t kGbaFontFallbackCount = {len(fallback_map)}u;")
     lines.append("static constexpr GbaGlyphFallback kGbaFontUppercaseFallback[] = {")
     for cp, fb in fallback_map:
@@ -291,109 +358,72 @@ def format_glyph_inc(
 def parse_args(argv: list[str]) -> argparse.Namespace:
     script_dir = Path(__file__).resolve().parent
     p = argparse.ArgumentParser(
-        description="Generate pre-baked 4bpp Vietnamese bitmap font (.bmp + Butano .json + GbaFontGlyphs.inc)."
+        description="Generate pre-baked 4bpp Vietnamese bitmap font (.bmp + Butano sprite .json + GbaFontGlyphs.inc)."
     )
-    p.add_argument(
-        "--project-dir",
-        default=".",
-        help="Target GBA project root (default: current directory)",
-    )
-    p.add_argument(
-        "--ttf",
-        default=str(script_dir / "ui.ttf"),
-        help="Source TrueType font path (default: resources/ui.ttf)",
-    )
-    p.add_argument(
-        "--font-size",
-        type=int,
-        default=8,
-        help="Pixel size for TTF rasterization (default: 8, fits 8x16 GBA tiles cleanly)",
-    )
-    p.add_argument(
-        "--tile-width",
-        type=int,
-        default=8,
-        help="GBA sprite tile width in pixels, multiple of 8 (default: 8)",
-    )
-    p.add_argument(
-        "--tile-height",
-        type=int,
-        default=16,
-        help="GBA sprite tile height in pixels, 8 or 16 recommended (default: 16)",
-    )
-    p.add_argument(
-        "--line-height",
-        type=int,
-        default=12,
-        help="Logical line advance height in pixels emitted in GbaFontGlyphs.inc (default: 12)",
-    )
-    p.add_argument(
-        "--baseline-y",
-        type=int,
-        default=3,
-        help="Vertical Y offset inside tile cell for font origin (default: 3)",
-    )
-    p.add_argument(
-        "--shadow",
-        action="store_true",
-        help="Add 1px dark drop-shadow (palette index 3) for readability over bright backgrounds",
-    )
-    p.add_argument(
-        "--no-uppercase-accents",
-        action="store_true",
-        help="Omit precomposed uppercase Vietnamese accented glyphs (rely on constexpr uppercase fallback)",
-    )
-    p.add_argument(
-        "--out-bmp",
-        default=None,
-        help="Output 4bpp BMP path (default: <project-dir>/graphics/vn_font.bmp)",
-    )
-    p.add_argument(
-        "--out-json",
-        default=None,
-        help="Output Butano sprite_tiles JSON path (default: <project-dir>/graphics/vn_font.json)",
-    )
-    p.add_argument(
-        "--out-inc",
-        default=None,
-        help="Output C++ constexpr glyph table path (default: <project-dir>/src/gba_engine/GbaFontGlyphs.inc)",
-    )
-    p.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Report glyph count and VRAM estimate without writing output files",
-    )
+    p.add_argument("--project-dir", default=".", help="Target GBA project root (default: current directory)")
+    p.add_argument("--ttf", default=str(script_dir / "ui.ttf"), help="Source TrueType font path (default: resources/ui.ttf)")
+    p.add_argument("--font-size", type=int, default=8,
+                   help="Pixel size for TTF rasterization (default: 8; its stacked diacritics need a 16 px tile)")
+    p.add_argument("--tile-width", type=int, default=8,
+                   help="Glyph frame width in pixels (default: 8). Width x height must be a legal GBA sprite shape")
+    p.add_argument("--tile-height", type=int, default=16,
+                   help="Glyph frame height in pixels (default: 16; 8 only with a smaller --font-size)")
+    p.add_argument("--line-height", type=int, default=12,
+                   help="Logical line advance height in pixels emitted in GbaFontGlyphs.inc (default: 12)")
+    p.add_argument("--baseline-y", type=int, default=None,
+                   help="Vertical draw offset of the font origin inside the tile (default: auto, so the tallest "
+                        "stacked diacritic starts at row 0)")
+    p.add_argument("--shadow", action="store_true",
+                   help="Add 1px dark drop-shadow (palette index 3) for readability over bright backgrounds")
+    p.add_argument("--no-uppercase-accents", action="store_true",
+                   help="Omit the 67 precomposed uppercase Vietnamese glyphs (runtime falls back to the lowercase form)")
+    p.add_argument("--out-bmp", default=None, help="Output 4bpp BMP path (default: <project-dir>/graphics/vn_font.bmp)")
+    p.add_argument("--out-json", default=None, help="Output Butano JSON path (default: <out-bmp> with .json)")
+    p.add_argument("--out-inc", default=None,
+                   help="Output C++ constexpr glyph table path (default: <project-dir>/src/gba_engine/GbaFontGlyphs.inc)")
+    p.add_argument("--dry-run", action="store_true", help="Report glyph count and VRAM estimate without writing output files")
     return p.parse_args(argv)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
 
-    if args.tile_width <= 0 or args.tile_width % 8 != 0:
-        print("[ERROR] --tile-width must be a positive multiple of 8.", file=sys.stderr)
+    if (args.tile_width, args.tile_height) not in VALID_SPRITE_SHAPES:
+        legal = ", ".join(f"{w}x{h}" for w, h in sorted(VALID_SPRITE_SHAPES))
+        print(f"[ERROR] {args.tile_width}x{args.tile_height} is not a legal GBA sprite shape ({legal}).", file=sys.stderr)
         return 1
-    if args.tile_height <= 0 or args.tile_height % 8 != 0:
-        print("[ERROR] --tile-height must be a positive multiple of 8 (8 or 16 for GBA sprites).", file=sys.stderr)
+    if args.font_size <= 0 or args.line_height <= 0:
+        print("[ERROR] --font-size and --line-height must be positive.", file=sys.stderr)
         return 1
 
     proj_dir = Path(args.project_dir).resolve()
     ttf_path = Path(args.ttf).resolve()
     out_bmp = Path(args.out_bmp).resolve() if args.out_bmp else proj_dir / "graphics" / "vn_font.bmp"
-    out_json = Path(args.out_json).resolve() if args.out_json else proj_dir / "graphics" / "vn_font.json"
+    out_json = Path(args.out_json).resolve() if args.out_json else out_bmp.with_suffix(".json")
     out_inc = Path(args.out_inc).resolve() if args.out_inc else proj_dir / "src" / "gba_engine" / "GbaFontGlyphs.inc"
+
+    stem = out_bmp.stem
+    if out_bmp.suffix.lower() != ".bmp" or not stem or not ("a" <= stem[0] <= "z") or \
+            any(c not in "abcdefghijklmnopqrstuvwxyz0123456789_" for c in stem):
+        print(f"[ERROR] Butano needs graphics names like [a-z][a-z0-9_]*.bmp, got '{out_bmp.name}'.", file=sys.stderr)
+        return 1
+    if out_json.stem != stem or out_json.parent != out_bmp.parent:
+        print("[ERROR] --out-json must sit next to --out-bmp with the same name (Butano pairs <name>.bmp/<name>.json).",
+              file=sys.stderr)
+        return 1
 
     include_upper = not args.no_uppercase_accents
     charset = build_charset(include_upper)
     fallback_map = build_uppercase_fallback_map()
     bytes_per_tile = (args.tile_width * args.tile_height) // 2
-    total_vram_bytes = len(charset) * bytes_per_tile
+    total_rom_bytes = len(charset) * bytes_per_tile
 
     if args.dry_run:
         print(
             f"[DRY-RUN] TTF={ttf_path} | glyphs={len(charset)} | "
             f"tile={args.tile_width}x{args.tile_height} 4bpp | "
             f"atlas={args.tile_width}x{len(charset) * args.tile_height} "
-            f"({total_vram_bytes} bytes if all loaded in OBJ VRAM)"
+            f"({total_rom_bytes} bytes of tiles in ROM; each visible glyph sprite uses {bytes_per_tile} bytes of OBJ VRAM)"
         )
         return 0
 
@@ -412,6 +442,18 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     font = ImageFont.truetype(str(ttf_path), args.font_size)
 
+    top, bottom = glyph_vertical_extent(font, charset)
+    if args.baseline_y is None:
+        y_off = -top
+        if bottom - top > args.tile_height:
+            print(f"[WARN] Glyph ink spans {bottom - top} px but tiles are {args.tile_height} px tall; "
+                  f"lower --font-size or raise --tile-height.", file=sys.stderr)
+    else:
+        y_off = args.baseline_y
+
+    # Detect glyphs missing from the TTF (rendered as .notdef, identical to a private-use codepoint).
+    notdef = mask_signature(font, "\uE000")
+
     palette: list[tuple[int, int, int]] = [
         TRANS_RGB,        # 0: transparent (#FF00FF)
         (255, 255, 255),  # 1: glyph core
@@ -423,27 +465,34 @@ def main(argv: Optional[list[str]] = None) -> int:
     atlas_h = len(charset) * args.tile_height
     atlas_indices: list[int] = []
     entries: list[tuple[int, int, int, int]] = []
+    clipped: list[str] = []
+    missing: list[str] = []
 
     for tile_idx, cp in enumerate(charset):
-        tile_buf, adv, vis_w = render_glyph_tile(
-            font,
-            chr(cp),
-            args.tile_width,
-            args.tile_height,
-            args.baseline_y,
-            args.shadow,
+        ch = chr(cp)
+        tile_buf, adv, vis_w, was_clipped = render_glyph_tile(
+            font, ch, args.tile_width, args.tile_height, y_off, args.shadow
         )
+        if was_clipped:
+            clipped.append(ch)
+        if notdef is not None and ch != " " and mask_signature(font, ch) == notdef:
+            missing.append(ch)
         atlas_indices.extend(tile_buf)
         entries.append((cp, tile_idx, adv, vis_w))
 
+    if missing:
+        print(f"[WARN] {len(missing)} glyph(s) missing from {ttf_path.name} (rendered as .notdef): "
+              f"{''.join(missing)}", file=sys.stderr)
+    if clipped:
+        print(f"[WARN] {len(clipped)} glyph(s) clipped vertically: {''.join(clipped)}", file=sys.stderr)
+
     out_bmp.parent.mkdir(parents=True, exist_ok=True)
-    out_json.parent.mkdir(parents=True, exist_ok=True)
     out_inc.parent.mkdir(parents=True, exist_ok=True)
 
     write_4bpp_bmp(out_bmp, atlas_w, atlas_h, atlas_indices, palette)
 
     json_meta = {
-        "type": "sprite_tiles",
+        "type": "sprite",
         "bpp_mode": "bpp_4",
         "height": args.tile_height,
     }
@@ -461,9 +510,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     print(
         f"Generated Vietnamese GBA font:\n"
-        f"  BMP  : {out_bmp} ({atlas_w}x{atlas_h}, 4bpp, {len(entries)} tiles)\n"
-        f"  JSON : {out_json} (type=sprite_tiles, height={args.tile_height})\n"
-        f"  INC  : {out_inc} (lineHeight={args.line_height}, rawTilesBytes={total_vram_bytes})"
+        f"  BMP  : {out_bmp} ({atlas_w}x{atlas_h}, 4bpp, {len(entries)} frames, y_off={y_off})\n"
+        f"  JSON : {out_json} (type=sprite -> bn::sprite_items::{stem}, height={args.tile_height})\n"
+        f"  INC  : {out_inc} (lineHeight={args.line_height}, tileBytes={total_rom_bytes})"
     )
     return 0
 

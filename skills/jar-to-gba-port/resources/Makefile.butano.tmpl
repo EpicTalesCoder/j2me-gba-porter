@@ -1,54 +1,89 @@
 #---------------------------------------------------------------------------------------------------------------------
 # Butano GBA Makefile Template for J2ME / 2D Mobile -> GBA Ports
 # Copy to your GBA project root as `Makefile` and adjust TARGET / ROMTITLE / ROMCODE if needed.
+# Mirrors the variable set of Butano's own template (butano/template/Makefile); every variable below is read by
+# $(LIBBUTANOABS)/butano.mak, so keep them all defined (empty is fine) when editing.
 #---------------------------------------------------------------------------------------------------------------------
 
-ifeq ($(strip $(DEVKITARM)),)
-$(error "Please set DEVKITARM in your environment. export DEVKITARM=<path to>devkitARM")
-endif
-
 ifeq ($(strip $(BUTANO)),)
-$(error "Please set BUTANO in your environment. export BUTANO=<path to>butano")
+$(error "Please set BUTANO in your environment to the Butano repository root. export BUTANO=<path to>butano")
 endif
 
 #---------------------------------------------------------------------------------------------------------------------
 # TARGET is the name of the output (.gba / .elf).
 # BUILD is the directory where object files & intermediate files will be placed.
+# LIBBUTANO is the main directory of butano library (the `butano` folder inside the Butano repository).
+# PYTHON is the path to the python interpreter (Butano asset tools need Python 3).
 # SOURCES is a list of directories containing source code.
 # INCLUDES is a list of directories containing extra header files.
-# DATA is a list of directories containing binary data.
-# GRAPHICS is a list of directories containing files to be processed by grit.
-# AUDIO is a list of directories containing files to be processed by mmutil.
-# DMGAUDIO is a list of directories containing DMG audio files.
+# DATA is a list of directories containing binary data files with *.bin extension.
+# GRAPHICS is a list of files and directories containing files to be processed by grit.
+# AUDIO is a list of files and directories containing files to be processed by the audio backend.
+# AUDIOBACKEND specifies the backend used for audio playback. Supported backends: maxmod, aas, null.
+# AUDIOTOOL is the path to the tool used process the audio files (empty = backend default).
+# DMGAUDIO is a list of files and directories containing files to be processed by the DMG audio backend.
+# DMGAUDIOBACKEND specifies the backend used for DMG audio playback. Supported backends: default, null.
+# ROMTITLE is a uppercase ASCII, max 12 characters text string containing the output ROM title.
+# ROMCODE is a uppercase ASCII, max 4 characters text string containing the output ROM code.
+# USERFLAGS is a list of additional compiler flags (C and C++):
+#     Pass -flto to enable link-time optimization.
+#     Pass -O0 or -Og to try to make debugging work.
+# USERCXXFLAGS is a list of additional compiler flags for C++ code only.
+# USERASFLAGS is a list of additional assembler flags.
+# USERLDFLAGS is a list of additional linker flags:
+#     Pass -flto=<number_of_cpu_cores> to enable parallel link-time optimization.
+# USERLIBDIRS is a list of additional directories containing libraries.
+#     Each libraries directory must contains include and lib subdirectories.
+# USERLIBS is a list of additional libraries to link with the project.
+# DEFAULTLIBS links standard system libraries when it is not empty.
+# STACKTRACE enables stack trace logging when it is not empty.
+# USERBUILD is a list of additional directories to remove when cleaning the project.
+# EXTTOOL is an optional command executed before processing audio, graphics and code files.
+#
+# All directories are specified relative to the project directory where the makefile is found.
 #---------------------------------------------------------------------------------------------------------------------
-TARGET          := j2me_gba_game
-BUILD           := build
-SOURCES         := src src/gba_platform src/gba_engine
-INCLUDES        := src
+TARGET          :=  j2me_gba_game
+BUILD           :=  build
+LIBBUTANO       :=  $(BUTANO)/butano
+PYTHON          :=  python3
+SOURCES         :=  src src/gba_platform src/gba_engine
+INCLUDES        :=  src
 DATA            :=
-GRAPHICS        := graphics
-AUDIO           := audio
+GRAPHICS        :=  graphics
+AUDIO           :=  audio
+AUDIOBACKEND    :=  maxmod
+AUDIOTOOL       :=
 DMGAUDIO        :=
-
-ROMTITLE        := J2ME_GBA_PORT
-ROMCODE         := J2ME
+DMGAUDIOBACKEND :=  default
+ROMTITLE        :=  J2ME_GBA_PRT
+ROMCODE         :=  J2ME
 
 #---------------------------------------------------------------------------------------------------------------------
 # Compiler / Linker flags:
-# -fno-exceptions -fno-rtti : Mandatory for zero-overhead GBA C++20 builds.
-# -Wall -Wextra -Werror     : Enforce clean, warning-free port code.
+# butano.mak already passes -std=c++23 -fno-rtti -fno-exceptions -fno-threadsafe-statics -O2 plus
+# -Wall -Wextra -Wpedantic -Wshadow -Wundef -Wuseless-cast -Wnull-dereference -Wswitch-default ...
+# NOTE: USERCXXFLAGS is also applied to Butano's own sources, so -Werror is NOT set here by default
+# (a newer GCC can warn inside Butano itself). Add `-Werror` locally once your port builds cleanly.
 #---------------------------------------------------------------------------------------------------------------------
-USERFLAGS       := -DGBA_TARGET=1
-USERCXXFLAGS    := -fno-exceptions -fno-rtti -Wall -Wextra -Werror
+USERFLAGS       :=  -DGBA_TARGET=1
+USERCXXFLAGS    :=
 USERASFLAGS     :=
 USERLDFLAGS     :=
+USERLIBDIRS     :=
+USERLIBS        :=
+DEFAULTLIBS     :=
+STACKTRACE      :=
+USERBUILD       :=
+EXTTOOL         :=
 
 #---------------------------------------------------------------------------------------------------------------------
-# Path to Butano library root:
+# Export absolute butano path:
 #---------------------------------------------------------------------------------------------------------------------
-LIBBUTANO       := $(BUTANO)/butano
+ifndef LIBBUTANOABS
+	export LIBBUTANOABS	:=	$(realpath $(LIBBUTANO))
+endif
 
 #---------------------------------------------------------------------------------------------------------------------
-# Build rules provided by Butano:
+# Include main makefile (auto-detects devkitARM via DEVKITARM or Wonderful Toolchain via WONDERFUL_TOOLCHAIN):
 #---------------------------------------------------------------------------------------------------------------------
-include $(LIBBUTANO)/butano.mak
+include $(LIBBUTANOABS)/butano.mak

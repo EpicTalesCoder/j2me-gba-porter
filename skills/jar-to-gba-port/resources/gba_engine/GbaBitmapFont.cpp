@@ -2,7 +2,6 @@
 #include "gba_platform/GbaPlatform.hpp"
 
 #include <array>
-#include <cstring>
 
 namespace gba_engine {
 
@@ -35,7 +34,9 @@ consteval std::array<FontGlyph, GbaBitmapFont::kBuiltInGlyphCount> buildDefaultG
     // 1. Printable ASCII: U+0020 .. U+007E (95 glyphs)
     for (uint16_t cp = 0x0020u; cp <= 0x007Eu; ++cp) {
         const char16_t ch = static_cast<char16_t>(cp);
-        tbl[idx] = FontGlyph{ch, static_cast<uint16_t>(idx), asciiAdvance(ch)};
+        const uint8_t adv = asciiAdvance(ch);
+        const uint8_t vis = (ch == u' ') ? 0u : static_cast<uint8_t>(adv > 1u ? adv - 1u : adv);
+        tbl[idx] = FontGlyph{ch, static_cast<uint16_t>(idx), adv, vis};
         ++idx;
     }
 
@@ -55,7 +56,8 @@ consteval std::array<FontGlyph, GbaBitmapFont::kBuiltInGlyphCount> buildDefaultG
         u'\u00FD'                                   // ý
     };
     for (char16_t ch : kLatin1Vn) {
-        tbl[idx] = FontGlyph{ch, static_cast<uint16_t>(idx), vnAdvance(ch)};
+        const uint8_t adv = vnAdvance(ch);
+        tbl[idx] = FontGlyph{ch, static_cast<uint16_t>(idx), adv, static_cast<uint8_t>(adv - 1u)};
         ++idx;
     }
 
@@ -69,14 +71,16 @@ consteval std::array<FontGlyph, GbaBitmapFont::kBuiltInGlyphCount> buildDefaultG
         u'\u01AF', u'\u01B0'  // Ư ư
     };
     for (char16_t ch : kExtAbVn) {
-        tbl[idx] = FontGlyph{ch, static_cast<uint16_t>(idx), vnAdvance(ch)};
+        const uint8_t adv = vnAdvance(ch);
+        tbl[idx] = FontGlyph{ch, static_cast<uint16_t>(idx), adv, static_cast<uint8_t>(adv - 1u)};
         ++idx;
     }
 
     // 4. Latin Extended Additional U+1EA0 .. U+1EF9 (90 glyphs)
     for (uint16_t cp = 0x1EA0u; cp <= 0x1EF9u; ++cp) {
         const char16_t ch = static_cast<char16_t>(cp);
-        tbl[idx] = FontGlyph{ch, static_cast<uint16_t>(idx), vnAdvance(ch)};
+        const uint8_t adv = vnAdvance(ch);
+        tbl[idx] = FontGlyph{ch, static_cast<uint16_t>(idx), adv, static_cast<uint8_t>(adv - 1u)};
         ++idx;
     }
 
@@ -88,6 +92,8 @@ constexpr auto kDefaultGlyphTable = buildDefaultGlyphTable();
 const FontGlyph* g_table = kDefaultGlyphTable.data();
 size_t g_tableCount = kDefaultGlyphTable.size();
 int g_lineHeight = GbaBitmapFont::kDefaultLineHeight;
+int g_tileWidth = GbaBitmapFont::kDefaultTileWidth;
+int g_tileHeight = GbaBitmapFont::kDefaultTileHeight;
 
 const FontGlyph* binarySearchGlyph(const FontGlyph* tbl, size_t count, char16_t ch) {
     if (!tbl || count == 0) {
@@ -112,13 +118,16 @@ const FontGlyph* binarySearchGlyph(const FontGlyph* tbl, size_t count, char16_t 
 
 } // namespace
 
-void GbaBitmapFont::init(int lineHeight) {
+void GbaBitmapFont::init(int lineAdvance) {
     g_table = kDefaultGlyphTable.data();
     g_tableCount = kDefaultGlyphTable.size();
-    g_lineHeight = lineHeight > 0 ? lineHeight : kDefaultLineHeight;
+    g_lineHeight = lineAdvance > 0 ? lineAdvance : kDefaultLineHeight;
+    g_tileWidth = kDefaultTileWidth;
+    g_tileHeight = kDefaultTileHeight;
 }
 
-void GbaBitmapFont::registerGlyphTable(const FontGlyph* sortedTable, size_t count, int lineHeight) {
+void GbaBitmapFont::registerGlyphTable(const FontGlyph* sortedTable, size_t count,
+                                       int lineAdvance, int cellWidth, int cellHeight) {
     if (sortedTable && count > 0) {
         g_table = sortedTable;
         g_tableCount = count;
@@ -126,7 +135,26 @@ void GbaBitmapFont::registerGlyphTable(const FontGlyph* sortedTable, size_t coun
         g_table = kDefaultGlyphTable.data();
         g_tableCount = kDefaultGlyphTable.size();
     }
-    g_lineHeight = lineHeight > 0 ? lineHeight : kDefaultLineHeight;
+    g_lineHeight = lineAdvance > 0 ? lineAdvance : kDefaultLineHeight;
+    if (cellWidth > 0) {
+        g_tileWidth = cellWidth;
+    }
+    if (cellHeight > 0) {
+        g_tileHeight = cellHeight;
+    }
+}
+
+void GbaBitmapFont::setTileSize(int cellWidth, int cellHeight) {
+    g_tileWidth = cellWidth > 0 ? cellWidth : kDefaultTileWidth;
+    g_tileHeight = cellHeight > 0 ? cellHeight : kDefaultTileHeight;
+}
+
+int GbaBitmapFont::tileWidth() {
+    return g_tileWidth;
+}
+
+int GbaBitmapFont::tileHeight() {
+    return g_tileHeight;
 }
 
 int GbaBitmapFont::lineHeight() {
@@ -208,44 +236,12 @@ char16_t GbaBitmapFont::nextUtf8Codepoint(const char* utf8, size_t byteLen, size
     if (!utf8 || pos >= byteLen) {
         return u'\0';
     }
-    const uint8_t b0 = static_cast<uint8_t>(utf8[pos]);
-    if (b0 < 0x80u) {
-        ++pos;
-        return static_cast<char16_t>(b0);
+    const uint32_t cp = decodeUtf8Codepoint(reinterpret_cast<const uint8_t*>(utf8), byteLen, pos);
+    if (cp == kUtf8Invalid || cp > 0xFFFFu) {
+        // Malformed input, or a supplementary-plane codepoint (emoji etc.) that no GBA glyph table covers.
+        return kUnicodeReplacementChar;
     }
-    if ((b0 & 0xE0u) == 0xC0u) {
-        if (pos + 1 >= byteLen) {
-            pos = byteLen;
-            return u'?';
-        }
-        const uint8_t b1 = static_cast<uint8_t>(utf8[pos + 1]);
-        if ((b1 & 0xC0u) != 0x80u) {
-            ++pos;
-            return u'?';
-        }
-        pos += 2;
-        return static_cast<char16_t>(((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu));
-    }
-    if ((b0 & 0xF0u) == 0xE0u) {
-        if (pos + 2 >= byteLen) {
-            pos = byteLen;
-            return u'?';
-        }
-        const uint8_t b1 = static_cast<uint8_t>(utf8[pos + 1]);
-        const uint8_t b2 = static_cast<uint8_t>(utf8[pos + 2]);
-        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
-            ++pos;
-            return u'?';
-        }
-        pos += 3;
-        return static_cast<char16_t>(((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu));
-    }
-    if ((b0 & 0xF8u) == 0xF0u) {
-        pos = (pos + 4 <= byteLen) ? (pos + 4) : byteLen;
-        return u'?';
-    }
-    ++pos;
-    return u'?';
+    return static_cast<char16_t>(cp);
 }
 
 int GbaBitmapFont::charWidth(char16_t ch) {
@@ -288,7 +284,7 @@ int GbaBitmapFont::stringWidthUtf8(const char* utf8) {
     if (!utf8) {
         return 0;
     }
-    return stringWidthUtf8(utf8, std::strlen(utf8));
+    return stringWidthUtf8(utf8, cstrLen(utf8));
 }
 
 size_t GbaBitmapFont::wrapLines(const char16_t* str, size_t len, int maxWidth,
@@ -363,6 +359,12 @@ size_t GbaBitmapFont::wrapLines(const char16_t* str, size_t len, int maxWidth,
                 curStart = spEnd;
                 continue;
             }
+            if (curLen == 0 && spW + tokW > effMax) {
+                // Drop leading spaces and let the normal token path split an overlong word within effMax.
+                i = spEnd;
+                curStart = spEnd;
+                continue;
+            }
             if (curLen == 0) {
                 curStart = i;
             }
@@ -425,7 +427,9 @@ int GbaBitmapFont::drawChar(GbaGraphics& g, GbaSpriteRef fontSheet, char16_t ch,
     }
     const GlyphLookupResult gl = lookupGlyph(ch);
     if (ch != u' ') {
-        g.drawSprite(fontSheet, x, y, kDefaultTileWidth, g_lineHeight, LEFT | TOP,
+        // Sprite size = glyph cell (e.g. 8x16), not the line advance: the font sprite_item has one graphics
+        // index per glyph and GbaGraphics places it by its top-left corner.
+        g.drawSprite(fontSheet, x, y, g_tileWidth, g_tileHeight, LEFT | TOP,
                      TRANS_NONE, gl.tileIndex, zOrder);
     }
     return static_cast<int>(gl.advanceWidth);

@@ -1,7 +1,5 @@
 #include "gba_platform/GbaPlatform.hpp"
 
-#include <cstring>
-
 #if defined(GBA_TARGET)
 #include "bn_core.h"
 #endif
@@ -17,13 +15,6 @@ uint64_t g_uiTicksMs = 1000ULL;
 const RomAssetEntry* g_assetTable = nullptr;
 size_t g_assetCount = 0;
 int32_t g_simulatedCpuQ12 = 0;
-
-bool cstrEqual(const char* a, const char* b) {
-    if (!a || !b) {
-        return false;
-    }
-    return std::strcmp(a, b) == 0;
-}
 
 } // namespace
 
@@ -102,6 +93,9 @@ int32_t GbaPlatform::lastCpuUsageQ12() {
 
 int GbaPlatform::lastCpuUsagePercent() {
     const int64_t q12 = static_cast<int64_t>(lastCpuUsageQ12());
+    if (q12 <= 0) {
+        return 0;
+    }
     return static_cast<int>((q12 * 100 + (gba_engine::FixedQ12::kOne >> 1)) / gba_engine::FixedQ12::kOne);
 }
 
@@ -113,7 +107,7 @@ void GbaPlatform::setSimulatedCpuUsageQ12(int32_t usageQ12) {
 
 void GbaPlatform::registerRomAssetTable(const RomAssetEntry* entries, size_t count) {
     g_assetTable = entries;
-    g_assetCount = count;
+    g_assetCount = entries ? count : 0;
 }
 
 bool GbaPlatform::findRomAsset(const char* path, const uint8_t*& outData, size_t& outSize) {
@@ -129,10 +123,13 @@ bool GbaPlatform::findRomAsset(const char* path, const uint8_t*& outData, size_t
             continue;
         }
         const char* entryNorm = (entryPath[0] == '/') ? (entryPath + 1) : entryPath;
-        if (cstrEqual(entryNorm, normalized)) {
+        if (gba_engine::cstrEquals(entryNorm, normalized)) {
+            if (!g_assetTable[i].data) {
+                return false;
+            }
             outData = g_assetTable[i].data;
             outSize = g_assetTable[i].size;
-            return outData != nullptr;
+            return true;
         }
     }
     return false;
@@ -146,65 +143,23 @@ size_t GbaPlatform::utf8ToU16(const char* utf8, size_t byteLen, char16_t* out, s
     if (!utf8 || !out || outCap == 0) {
         return 0;
     }
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(utf8);
     size_t i = 0;
     size_t outLen = 0;
     while (i < byteLen && outLen < outCap) {
-        const uint8_t b0 = static_cast<uint8_t>(utf8[i]);
-        if (b0 < 0x80u) {
-            out[outLen++] = static_cast<char16_t>(b0);
-            ++i;
-        } else if ((b0 & 0xE0u) == 0xC0u) {
-            if (i + 1 >= byteLen) {
-                break;
-            }
-            const uint8_t b1 = static_cast<uint8_t>(utf8[i + 1]);
-            if ((b1 & 0xC0u) != 0x80u) {
-                out[outLen++] = u'?';
-                ++i;
-                continue;
-            }
-            const uint32_t cp = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+        const uint32_t cp = gba_engine::decodeUtf8Codepoint(bytes, byteLen, i);
+        if (cp == gba_engine::kUtf8Invalid) {
+            // Overlong, surrogate, > U+10FFFF, stray continuation or truncated sequence -> one U+FFFD.
+            out[outLen++] = gba_engine::kUnicodeReplacementChar;
+        } else if (cp < 0x10000u) {
             out[outLen++] = static_cast<char16_t>(cp);
-            i += 2;
-        } else if ((b0 & 0xF0u) == 0xE0u) {
-            if (i + 2 >= byteLen) {
-                break;
-            }
-            const uint8_t b1 = static_cast<uint8_t>(utf8[i + 1]);
-            const uint8_t b2 = static_cast<uint8_t>(utf8[i + 2]);
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
-                out[outLen++] = u'?';
-                ++i;
-                continue;
-            }
-            const uint32_t cp = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
-            out[outLen++] = static_cast<char16_t>(cp);
-            i += 3;
-        } else if ((b0 & 0xF8u) == 0xF0u) {
-            if (i + 3 >= byteLen) {
-                break;
-            }
-            const uint8_t b1 = static_cast<uint8_t>(utf8[i + 1]);
-            const uint8_t b2 = static_cast<uint8_t>(utf8[i + 2]);
-            const uint8_t b3 = static_cast<uint8_t>(utf8[i + 3]);
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
-                out[outLen++] = u'?';
-                ++i;
-                continue;
-            }
-            uint32_t cp = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) |
-                          ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
-            cp -= 0x10000u;
-            if (outLen + 1 < outCap) {
-                out[outLen++] = static_cast<char16_t>(0xD800u + (cp >> 10));
-                out[outLen++] = static_cast<char16_t>(0xDC00u + (cp & 0x3FFu));
-            } else {
-                break;
-            }
-            i += 4;
         } else {
-            out[outLen++] = u'?';
-            ++i;
+            if (outCap - outLen < 2) {
+                break; // never split a surrogate pair across the output boundary
+            }
+            const uint32_t v = cp - 0x10000u;
+            out[outLen++] = static_cast<char16_t>(0xD800u + (v >> 10));
+            out[outLen++] = static_cast<char16_t>(0xDC00u + (v & 0x3FFu));
         }
     }
     return outLen;
@@ -214,7 +169,7 @@ size_t GbaPlatform::utf8ToU16(const char* utf8, char16_t* out, size_t outCap) {
     if (!utf8) {
         return 0;
     }
-    return utf8ToU16(utf8, std::strlen(utf8), out, outCap);
+    return utf8ToU16(utf8, gba_engine::cstrLen(utf8), out, outCap);
 }
 
 size_t GbaPlatform::u16ToUtf8(const char16_t* u16, size_t u16Len, char* out, size_t outCap) {
@@ -227,19 +182,34 @@ size_t GbaPlatform::u16ToUtf8(const char16_t* u16, size_t u16Len, char* out, siz
     }
     size_t outLen = 0;
     for (size_t i = 0; i < u16Len; ++i) {
-        const uint16_t ch = static_cast<uint16_t>(u16[i]);
-        if (ch < 0x80u) {
-            if (outLen + 1 >= outCap) break;
-            out[outLen++] = static_cast<char>(ch);
-        } else if (ch < 0x800u) {
-            if (outLen + 2 >= outCap) break;
-            out[outLen++] = static_cast<char>(0xC0u | (ch >> 6));
-            out[outLen++] = static_cast<char>(0x80u | (ch & 0x3Fu));
+        uint32_t cp = u16[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < u16Len &&
+            u16[i + 1] >= 0xDC00u && u16[i + 1] <= 0xDFFFu) {
+            // Valid surrogate pair -> one 4-byte UTF-8 sequence (not CESU-8).
+            cp = 0x10000u + ((cp - 0xD800u) << 10) + (static_cast<uint32_t>(u16[i + 1]) - 0xDC00u);
+            if (outCap - outLen <= 4) break;
+            out[outLen++] = static_cast<char>(0xF0u | (cp >> 18));
+            out[outLen++] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+            out[outLen++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+            out[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+            ++i;
+            continue;
+        }
+        if (cp >= 0xD800u && cp <= 0xDFFFu) {
+            cp = gba_engine::kUnicodeReplacementChar; // lone surrogate is not encodable in UTF-8
+        }
+        if (cp < 0x80u) {
+            if (outCap - outLen <= 1) break;
+            out[outLen++] = static_cast<char>(cp);
+        } else if (cp < 0x800u) {
+            if (outCap - outLen <= 2) break;
+            out[outLen++] = static_cast<char>(0xC0u | (cp >> 6));
+            out[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
         } else {
-            if (outLen + 3 >= outCap) break;
-            out[outLen++] = static_cast<char>(0xE0u | (ch >> 12));
-            out[outLen++] = static_cast<char>(0x80u | ((ch >> 6) & 0x3Fu));
-            out[outLen++] = static_cast<char>(0x80u | (ch & 0x3Fu));
+            if (outCap - outLen <= 3) break;
+            out[outLen++] = static_cast<char>(0xE0u | (cp >> 12));
+            out[outLen++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+            out[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
         }
     }
     out[outLen] = '\0';

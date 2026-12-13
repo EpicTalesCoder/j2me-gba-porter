@@ -47,10 +47,22 @@ struct WheelOutput {
     int activeSlot = -1;
 };
 
+/// L/R shoulder Quick-Wheel state machine (pure logic, no Butano dependency).
+/// Rules:
+///  * L alone opens the left layout (default Radial8), R alone the right layout (default Keypad3x4);
+///    L+R pressed on the same frame opens the right layout.
+///  * The shoulder that opened the wheel owns it: pressing the other shoulder meanwhile is ignored, and
+///    releasing the owner closes the wheel (confirm-on-release). If the other shoulder is still held at that
+///    moment, the wheel stays closed until BOTH shoulders are released (no surprise re-open / layout switch).
+///  * Radial8: a direction selects on press; releasing one key of a diagonal only downgrades the selection
+///    after it has been stable for kDiagonalReleaseGraceFrames, so letting go of a diagonal plus the shoulder
+///    over 1-3 frames still confirms the diagonal.
+///  * B cancels; the cancel sticks until a NEW direction press (holding the old direction does not re-select).
 class GbaQuickWheel {
 public:
     static constexpr int kRadialSlots = 8;
     static constexpr int kKeypadSlots = 12;
+    static constexpr uint8_t kDiagonalReleaseGraceFrames = 4;
 
     void init();
     void reset();
@@ -69,6 +81,8 @@ public:
     WheelLayoutMode activeLayout() const;
     int activeSlot() const { return activeSlot_; }
     bool isCancelled() const { return cancelled_; }
+    /// True after the owner shoulder closed the wheel while the other shoulder was still held.
+    bool isWaitingForShoulderRelease() const { return waitShouldersReleased_; }
 
     const WheelSlot& getActiveSlotInfo(int index) const;
     int activeSlotCount() const;
@@ -87,6 +101,9 @@ private:
     bool confirmedThisOpen_ = false;
     bool cancelled_ = false;
     bool confirmOnRelease_ = true;
+    bool waitShouldersReleased_ = false;
+    uint8_t prevDirMask_ = 0;
+    uint8_t dirStableFrames_ = 0;
 
     static void copyLabel(std::array<char, 12>& dst, const char* src);
     int resolveRadialDirection(bool up, bool down, bool left, bool right) const;

@@ -45,22 +45,66 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+resolve_abs_path() {
+    local p="$1"
+    local suffix=""
+    while [ ! -d "$p" ]; do
+        local base parent
+        base="$(basename "$p")"
+        parent="$(dirname "$p")"
+        if [ "$parent" = "$p" ]; then
+            break
+        fi
+        suffix="/${base}${suffix}"
+        p="$parent"
+    done
+    local root
+    root="$(cd "$p" && pwd -P)"
+    if [ "$root" = "/" ]; then
+        echo "${suffix:-/}"
+    else
+        echo "${root}${suffix}"
+    fi
+}
+
 install_dir() {
     local src="$1"
     local dst="$2"
-    if [ "$DRY_RUN" -eq 1 ]; then
-        echo "[DRY-RUN] Copy $src -> $dst"
-        return 0
-    fi
     if [ ! -d "$src" ]; then
         echo "Error: source directory not found: $src" >&2
         exit 1
     fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] Copy $src -> $dst"
+        return 0
+    fi
+    local src_abs dst_abs
+    src_abs="$(cd "$src" && pwd -P)"
+    dst_abs="$(resolve_abs_path "$dst")"
+    # Never delete the source tree (e.g. running ./install.sh from the installed copy itself).
+    if [ "$src_abs" = "$dst_abs" ]; then
+        echo "[SKIP] Source is already the install target: $dst_abs"
+        return 0
+    fi
+    case "$src_abs/" in
+        "$dst_abs/"*)
+            echo "Error: source $src_abs is inside the install target $dst_abs" >&2
+            exit 1
+            ;;
+    esac
+    case "$dst_abs/" in
+        "$src_abs/"*)
+            echo "Error: install target $dst_abs is inside the source tree $src_abs" >&2
+            exit 1
+            ;;
+    esac
     mkdir -p "$(dirname "$dst")"
     rm -rf "$dst"
     cp -R "$src" "$dst"
-    find "$dst" \( -name "*.sh" -o -name "*.py" \) -exec chmod +x {} + 2>/dev/null || true
-    find "$dst" \( -name ".DS_Store" -o -name "__pycache__" \) -exec rm -rf {} + 2>/dev/null || true
+    # Strip VCS metadata and OS/Python junk from the installed copy.
+    rm -rf "$dst/.git"
+    find "$dst" \( -name ".DS_Store" -o -name "__pycache__" -o -name "*.pyc" \) -prune -exec rm -rf {} + 2>/dev/null || true
+    find "$dst" \( -name "*.sh" -o -name "*.py" \) -type f -exec chmod 0755 {} + 2>/dev/null || true
     echo "[OK] Installed: $dst"
 }
 
@@ -84,26 +128,55 @@ fi
 
 echo ""
 echo "--- Checking host prerequisites ---"
-for cmd in arm-none-eabi-g++ grit mmutil mgba java python3 apktool jadx; do
-    if command -v "$cmd" >/dev/null 2>&1; then
-        echo "  [OK] $cmd -> $(command -v "$cmd")"
-    else
-        echo "  [MISSING] $cmd (cần cài nếu port/decompile/build GBA trên máy này)"
-    fi
-done
+# devkitPro tools (and Ubuntu's /usr/games/mgba from mgba-sdl) often live outside default PATH.
+CHECK_PATH="$PATH:/usr/games"
+[ -n "${DEVKITARM:-}" ] && CHECK_PATH="${DEVKITARM}/bin:${CHECK_PATH}"
+CHECK_PATH="${DEVKITPRO:-/opt/devkitpro}/tools/bin:${CHECK_PATH}"
+check_cmd() {
+    local label="$1"; shift
+    local c
+    for c in "$@"; do
+        [ -n "$c" ] || continue
+        if PATH="$CHECK_PATH" command -v "$c" >/dev/null 2>&1; then
+            echo "  [OK] $c -> $(PATH="$CHECK_PATH" command -v "$c")"
+            return 0
+        fi
+    done
+    echo "  [MISSING] $* ($label)"
+}
+check_cmd "devkitARM, gói gba-dev" arm-none-eabi-g++
+check_cmd "devkitARM, gói gba-dev" arm-none-eabi-size
+check_cmd "devkitPro tools, gói gba-dev" grit
+check_cmd "devkitPro tools, gói gba-dev" mmutil
+check_cmd "devkitPro tools, gói gba-dev" gbafix
+check_cmd "GNU make" make
+check_cmd "Python 3 cho Butano asset tools và script Phase 2" python3
+check_cmd "g++ host cho --host-tests" g++
+check_cmd "Java cho Vineflower/CFR (Phase 1)" java
+check_cmd "giả lập mGBA cho smoke test" ${MGBA:+"$MGBA"} mgba mgba-sdl mgba-qt
+check_cmd "tùy chọn: chuyển đổi audio" ffmpeg sox
+check_cmd "tùy chọn: frontend .apk" apktool
+check_cmd "tùy chọn: frontend .apk" jadx
 
 echo ""
 echo "--- Checking GBA SDK environment ---"
+if [ -n "${DEVKITPRO:-}" ] && [ -d "${DEVKITPRO}" ]; then
+    echo "  [OK] DEVKITPRO -> ${DEVKITPRO}"
+else
+    echo "  [MISSING] DEVKITPRO (vd: export DEVKITPRO=/opt/devkitpro)"
+fi
 if [ -n "${DEVKITARM:-}" ] && [ -d "${DEVKITARM}" ]; then
     echo "  [OK] DEVKITARM -> ${DEVKITARM}"
 else
-    echo "  [MISSING] DEVKITARM (cần trỏ tới devkitPro/devkitARM để biên dịch .gba)"
+    echo "  [MISSING] DEVKITARM (vd: export DEVKITARM=\$DEVKITPRO/devkitARM)"
 fi
 
-if [ -n "${BUTANO:-}" ] && [ -d "${BUTANO}" ]; then
-    echo "  [OK] BUTANO -> ${BUTANO}"
+if [ -n "${BUTANO:-}" ] && [ -f "${BUTANO}/butano/butano.mak" ]; then
+    echo "  [OK] BUTANO -> ${BUTANO} (tìm thấy butano/butano.mak)"
+elif [ -n "${BUTANO:-}" ]; then
+    echo "  [MISSING] BUTANO=${BUTANO} không phải thư mục gốc repo Butano (thiếu \$BUTANO/butano/butano.mak)"
 else
-    echo "  [MISSING] BUTANO (cần trỏ tới thư mục butano/ để link libbutano)"
+    echo "  [MISSING] BUTANO (trỏ tới thư mục gốc repo Butano đã clone, vd: export BUTANO=\$HOME/butano)"
 fi
 
 echo "Done! Start a new chat turn for your agent to load the installed plugin/skills."
