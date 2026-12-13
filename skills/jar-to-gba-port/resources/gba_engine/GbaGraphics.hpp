@@ -1,0 +1,114 @@
+#pragma once
+
+#include "gba_engine/GbaTypes.hpp"
+#include "gba_platform/GbaDisplay.hpp"
+#include <array>
+#include <cstdint>
+
+#if defined(GBA_TARGET)
+#include "bn_optional.h"
+#include "bn_regular_bg_item.h"
+#include "bn_regular_bg_ptr.h"
+#include "bn_sprite_item.h"
+#include "bn_sprite_ptr.h"
+#include "bn_vector.h"
+#endif
+
+namespace gba_engine {
+
+/// Converts J2ME 0xRRGGBB into GBA 15-bit BGR555 color.
+inline constexpr uint16_t rgb888ToBgr555(uint32_t rgb) {
+    const uint16_t r = static_cast<uint16_t>((rgb >> 19) & 0x1Fu);
+    const uint16_t g = static_cast<uint16_t>((rgb >> 11) & 0x1Fu);
+    const uint16_t b = static_cast<uint16_t>((rgb >> 3) & 0x1Fu);
+    return static_cast<uint16_t>((b << 10) | (g << 5) | r);
+}
+
+struct SpriteDrawRecord {
+    int16_t screenX = 0;
+    int16_t screenY = 0;
+    int16_t width = 0;
+    int16_t height = 0;
+    uint16_t tileIndex = 0;
+    uint8_t zOrder = 0;
+    bool hFlip = false;
+    bool vFlip = false;
+    bool clippedOut = false;
+};
+
+#if defined(GBA_TARGET)
+using GbaSpriteRef = const bn::sprite_item*;
+using GbaBgRef = const bn::regular_bg_item*;
+#else
+using GbaSpriteRef = const void*;
+using GbaBgRef = const void*;
+#endif
+
+class GbaGraphics {
+public:
+    static constexpr int kMaxOamSprites = gba_limits::kMaxOamSprites;
+    static constexpr int kMaxBgLayers = 4;
+
+    void beginFrame(int width = gba_limits::kScreenWidth, int height = gba_limits::kScreenHeight);
+    void endFrame();
+
+    void translate(int dx, int dy) { tx_ += dx; ty_ += dy; }
+    int getTranslateX() const { return tx_; }
+    int getTranslateY() const { return ty_; }
+
+    int width() const { return width_; }
+    int height() const { return height_; }
+
+    void setColor(uint32_t rgb);
+    void setColor(int r, int g, int b);
+    uint32_t getColor() const { return colorRgb_; }
+    uint16_t getColorBgr555() const { return colorBgr555_; }
+
+    void setClip(int x, int y, int w, int h);
+    void clipRect(int x, int y, int w, int h);
+    void resetClip();
+    int getClipX() const { return clip_.x - tx_; }
+    int getClipY() const { return clip_.y - ty_; }
+    int getClipWidth() const { return clip_.w; }
+    int getClipHeight() const { return clip_.h; }
+    const Rect& screenClipRect() const { return clip_; }
+
+    void applyAnchor(int& x, int& y, int w, int h, int anchor) const;
+    static void transformToFlips(int transform, bool& outHFlip, bool& outVFlip);
+
+    /// Submits a sprite into the current frame's OAM pool (respecting clip, anchor, and 128-OAM limit).
+    /// Returns false if clipped out or if OAM budget (128 sprites) is exhausted.
+    bool drawSprite(GbaSpriteRef item, int x, int y, int w, int h, int anchor,
+                    int transform = TRANS_NONE, uint16_t tileIndex = 0, uint8_t zOrder = 0);
+
+    bool setRegularBg(int layer, GbaBgRef item, int scrollX = 0, int scrollY = 0);
+    void clearRegularBg(int layer);
+
+    // OAM & VRAM budget telemetry
+    int spritesUsed() const { return static_cast<int>(drawCount_); }
+    int spritesPeak() const { return static_cast<int>(peakSprites_); }
+    int spritesDroppedOam() const { return static_cast<int>(droppedOam_); }
+    bool isOamBudgetExceeded() const { return droppedOam_ > 0; }
+    const SpriteDrawRecord* recordedSprites() const { return records_.data(); }
+
+private:
+    int width_ = gba_limits::kScreenWidth;
+    int height_ = gba_limits::kScreenHeight;
+    int tx_ = 0;
+    int ty_ = 0;
+    uint32_t colorRgb_ = 0x000000u;
+    uint16_t colorBgr555_ = 0;
+    Rect clip_{0, 0, gba_limits::kScreenWidth, gba_limits::kScreenHeight};
+
+    std::array<SpriteDrawRecord, kMaxOamSprites> records_{};
+    uint16_t drawCount_ = 0;
+    uint16_t peakSprites_ = 0;
+    uint16_t droppedOam_ = 0;
+
+#if defined(GBA_TARGET)
+    bn::vector<bn::sprite_ptr, kMaxOamSprites> oamPool_;
+    bn::optional<bn::regular_bg_ptr> bgLayers_[kMaxBgLayers];
+#endif
+};
+
+} // namespace gba_engine

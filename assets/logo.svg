@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect x="8" y="8" width="112" height="112" rx="22" fill="#0F172A"/>
+  <rect x="18" y="18" width="92" height="54" rx="8" fill="#1E293B" stroke="#818CF8" stroke-width="3"/>
+  <text x="64" y="45" text-anchor="middle" font-family="monospace" font-size="22" font-weight="bold" fill="#E0E7FF">GBA</text>
+  <text x="64" y="61" text-anchor="middle" font-family="monospace" font-size="11" font-weight="bold" fill="#38BDF8">C++20</text>
+  <rect x="27" y="84" width="8" height="22" rx="2" fill="#334155" stroke="#64748B" stroke-width="1.5"/>
+  <rect x="20" y="91" width="22" height="8" rx="2" fill="#334155" stroke="#64748B" stroke-width="1.5"/>
+  <rect x="52" y="91" width="10" height="4" rx="2" fill="#475569"/>
+  <rect x="52" y="98" width="10" height="4" rx="2" fill="#475569"/>
+  <circle cx="80" cy="99" r="7.5" fill="#334155" stroke="#64748B" stroke-width="1.5"/>
+  <text x="80" y="102" text-anchor="middle" font-family="monospace" font-size="8" font-weight="bold" fill="#CBD5E1">B</text>
+  <circle cx="99" cy="91" r="7.5" fill="#10B981" stroke="#6EE7B7" stroke-width="1.5"/>
+  <text x="99" y="94" text-anchor="middle" font-family="monospace" font-size="8" font-weight="bold" fill="#ECFDF5">A</text>
+</svg>

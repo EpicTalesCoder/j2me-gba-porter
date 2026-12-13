@@ -1,0 +1,12 @@
+{
+  "name": "j2me-gba-porter",
+  "displayName": "J2ME / 2D Mobile to GBA (Butano C++20) Porter",
+  "version": "1.0.0",
+  "description": "Modular Frontend -> Shared GBA Backend (Butano C++20 + devkitARM) porting kit for J2ME .jar and 2D mobile (.apk/.ipa) demakes: Vineflower + CFR decompilers, Feasibility Gate, 240x160 PPU/Tile/OAM with 4bpp/8bpp grit pipeline, pre-baked Vietnamese bitmap font, Maxmod audio, L/R Quick-Wheel keypad remap, 32KB SRAM CRC save, and IWRAM/EWRAM/VRAM/mGBA QA workflows.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Port game J2ME .jar trong thư mục này sang GBA ROM (.gba) bằng Butano C++20",
+    "Kiểm tra Feasibility Gate và demake game 2D .apk / .ipa sang GBA dùng backend chung",
+    "Kiểm tra ngân sách IWRAM/EWRAM/VRAM/OAM, lỗi bảng màu grit, font tiếng Việt hoặc chạy thử mGBA cho bản port GBA"
+  ]
+}

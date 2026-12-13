@@ -1,0 +1,54 @@
+#---------------------------------------------------------------------------------------------------------------------
+# Butano GBA Makefile Template for J2ME / 2D Mobile -> GBA Ports
+# Copy to your GBA project root as `Makefile` and adjust TARGET / ROMTITLE / ROMCODE if needed.
+#---------------------------------------------------------------------------------------------------------------------
+
+ifeq ($(strip $(DEVKITARM)),)
+$(error "Please set DEVKITARM in your environment. export DEVKITARM=<path to>devkitARM")
+endif
+
+ifeq ($(strip $(BUTANO)),)
+$(error "Please set BUTANO in your environment. export BUTANO=<path to>butano")
+endif
+
+#---------------------------------------------------------------------------------------------------------------------
+# TARGET is the name of the output (.gba / .elf).
+# BUILD is the directory where object files & intermediate files will be placed.
+# SOURCES is a list of directories containing source code.
+# INCLUDES is a list of directories containing extra header files.
+# DATA is a list of directories containing binary data.
+# GRAPHICS is a list of directories containing files to be processed by grit.
+# AUDIO is a list of directories containing files to be processed by mmutil.
+# DMGAUDIO is a list of directories containing DMG audio files.
+#---------------------------------------------------------------------------------------------------------------------
+TARGET          := j2me_gba_game
+BUILD           := build
+SOURCES         := src src/gba_platform src/gba_engine
+INCLUDES        := src
+DATA            :=
+GRAPHICS        := graphics
+AUDIO           := audio
+DMGAUDIO        :=
+
+ROMTITLE        := J2ME_GBA_PORT
+ROMCODE         := J2ME
+
+#---------------------------------------------------------------------------------------------------------------------
+# Compiler / Linker flags:
+# -fno-exceptions -fno-rtti : Mandatory for zero-overhead GBA C++20 builds.
+# -Wall -Wextra -Werror     : Enforce clean, warning-free port code.
+#---------------------------------------------------------------------------------------------------------------------
+USERFLAGS       := -DGBA_TARGET=1
+USERCXXFLAGS    := -fno-exceptions -fno-rtti -Wall -Wextra -Werror
+USERASFLAGS     :=
+USERLDFLAGS     :=
+
+#---------------------------------------------------------------------------------------------------------------------
+# Path to Butano library root:
+#---------------------------------------------------------------------------------------------------------------------
+LIBBUTANO       := $(BUTANO)/butano
+
+#---------------------------------------------------------------------------------------------------------------------
+# Build rules provided by Butano:
+#---------------------------------------------------------------------------------------------------------------------
+include $(LIBBUTANO)/butano.mak
