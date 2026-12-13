@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installer for j2me-gba-porter (Plugin or standalone Skills)
+# Installer for j2me-gba-porter (Plugin, standalone Skills, or Cloud Personal Skills bundle)
 # Usage:
-#   ./install.sh [--plugin | --skills | --workspace <dir>] [--dry-run]
+#   ./install.sh [--plugin | --skills | --workspace <dir> | --cloud-bundle <dir>] [--dry-run]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODE="plugin"
 WORKSPACE_DIR=""
+CLOUD_BUNDLE_DIR=""
 DRY_RUN=0
+
+usage() {
+    echo "Usage: $0 [--plugin | --skills | --workspace <dir> | --cloud-bundle <dir>] [--dry-run]"
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -25,7 +30,17 @@ while [ $# -gt 0 ]; do
             WORKSPACE_DIR="${2:-}"
             if [ -z "$WORKSPACE_DIR" ] || [[ "$WORKSPACE_DIR" == -* ]]; then
                 echo "Error: --workspace requires a directory path" >&2
-                echo "Usage: $0 [--plugin | --skills | --workspace <dir>] [--dry-run]" >&2
+                usage >&2
+                exit 1
+            fi
+            shift 2
+            ;;
+        --cloud-bundle)
+            MODE="cloud-bundle"
+            CLOUD_BUNDLE_DIR="${2:-}"
+            if [ -z "$CLOUD_BUNDLE_DIR" ] || [[ "$CLOUD_BUNDLE_DIR" == -* ]]; then
+                echo "Error: --cloud-bundle requires a directory path" >&2
+                usage >&2
                 exit 1
             fi
             shift 2
@@ -35,11 +50,12 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         -h|--help)
-            echo "Usage: $0 [--plugin | --skills | --workspace <dir>] [--dry-run]"
+            usage
             exit 0
             ;;
         *)
             echo "Unknown argument: $1" >&2
+            usage >&2
             exit 1
             ;;
     esac
@@ -115,7 +131,11 @@ SKILLS=(
 )
 
 if [ "$MODE" = "plugin" ]; then
-    install_dir "$SCRIPT_DIR" "${HOME}/.gemini/config/plugins/j2me-gba-porter"
+    PLUGIN_DST="${HOME}/.gemini/config/plugins/j2me-gba-porter"
+    install_dir "$SCRIPT_DIR" "$PLUGIN_DST"
+    if [ "$DRY_RUN" -eq 0 ] && [ "$(cd "$SCRIPT_DIR" && pwd -P)" != "$(resolve_abs_path "$PLUGIN_DST")" ]; then
+        rm -rf "$PLUGIN_DST/.agents"
+    fi
 elif [ "$MODE" = "skills" ]; then
     for skill in "${SKILLS[@]}"; do
         install_dir "$SCRIPT_DIR/skills/$skill" "${HOME}/.gemini/config/skills/$skill"
@@ -123,6 +143,25 @@ elif [ "$MODE" = "skills" ]; then
 elif [ "$MODE" = "workspace" ]; then
     for skill in "${SKILLS[@]}"; do
         install_dir "$SCRIPT_DIR/skills/$skill" "$WORKSPACE_DIR/.agents/skills/$skill"
+    done
+elif [ "$MODE" = "cloud-bundle" ]; then
+    for skill in "${SKILLS[@]}"; do
+        dst_skill="$CLOUD_BUNDLE_DIR/$skill"
+        install_dir "$SCRIPT_DIR/skills/$skill" "$dst_skill"
+        if [ "$DRY_RUN" -eq 0 ]; then
+            # Omit bundled decompiler JARs (> 2 MiB limit for Cloud Personal Skills);
+            # decompile_jar.sh auto-downloads & SHA-256 verifies them on first run.
+            rm -f "$dst_skill/scripts/vineflower-1.12.0.jar" "$dst_skill/scripts/cfr-0.152.jar"
+            size_kb="$(du -sk "$dst_skill" | awk '{print $1}')"
+            file_count="$(find "$dst_skill" -type f | wc -l | tr -d ' ')"
+            if [ "$size_kb" -ge 2048 ] || [ "$file_count" -gt 100 ]; then
+                echo "Error: $skill exceeds Cloud Personal Skill limits (${size_kb} KiB, ${file_count} files; max 2048 KiB / 100 files)" >&2
+                exit 1
+            fi
+            echo "  [CLOUD-OK] $skill -> ${size_kb} KiB, ${file_count} files (ready for Customizations > Skills > + Add Skill)"
+        else
+            echo "  [DRY-RUN] Strip vineflower-1.12.0.jar & cfr-0.152.jar from $dst_skill (< 2 MiB Cloud Personal Skill)"
+        fi
     done
 fi
 

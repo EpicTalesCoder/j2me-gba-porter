@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Unpack a J2ME / Java .jar into <project_dir>/decompiled_java/{raw_assets,src_vineflower,src_cfr}
 #
-# Usage: ./decompile_jar.sh [--lib <midp.jar>]... [--keep] <game.jar> [project_dir]
+# Usage: ./decompile_jar.sh [--lib <midp.jar>]... [--keep] [--offline] <game.jar> [project_dir]
 #
 #   raw_assets/      every file of the jar (classes + PNG/MIDI/bin resources + META-INF/MANIFEST.MF)
 #   src_vineflower/  primary decompilation (Vineflower 1.12.0, needs Java 17+)
@@ -14,7 +14,7 @@ set -euo pipefail
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--lib <library.jar>]... [--keep] <game.jar> [project_dir]
+Usage: $(basename "$0") [--lib <library.jar>]... [--keep] [--offline] <game.jar> [project_dir]
 
 Unpacks raw assets and runs dual decompilation (Vineflower + CFR) into
 <project_dir>/decompiled_java/{raw_assets,src_vineflower,src_cfr}.
@@ -24,7 +24,15 @@ Options:
   --lib <jar>   Add a library jar (e.g. MIDP 2.0 / CLDC 1.1 stubs, Nokia UI API) to the
                 decompilers' classpath so javax.microedition.* types resolve. Repeatable.
   --keep        Do not wipe previous src_vineflower/ and src_cfr/ output before decompiling.
+  --offline     Do not download missing Vineflower/CFR JARs from GitHub Releases.
   -h, --help    Show this help.
+
+Environment:
+  J2ME_GBA_DECOMPILERS_DIR  Optional directory containing vineflower-1.12.0.jar and cfr-0.152.jar.
+                            When bundled JARs are omitted (e.g. Antigravity Cloud Personal Skills),
+                            missing JARs are downloaded from official GitHub Releases, verified
+                            against pinned SHA-256 hashes, and cached in
+                            \${XDG_CACHE_HOME:-\$HOME/.cache}/j2me-gba-porter/decompilers/.
 
 Exit codes: 0 ok, 1 usage/input/unpack error, 2 one decompiler failed, 3 both failed.
 EOF
@@ -32,6 +40,7 @@ EOF
 
 LIBS=()
 KEEP=0
+OFFLINE=0
 POSITIONAL=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -41,6 +50,7 @@ while [ $# -gt 0 ]; do
             LIBS+=("$2"); shift 2 ;;
         --lib=*) LIBS+=("${1#--lib=}"); shift ;;
         --keep) KEEP=1; shift ;;
+        --offline) OFFLINE=1; shift ;;
         --) shift; while [ $# -gt 0 ]; do POSITIONAL+=("$1"); shift; done ;;
         -*) echo "[ERROR] Unknown option: $1" >&2; usage >&2; exit 1 ;;
         *) POSITIONAL+=("$1"); shift ;;
@@ -74,12 +84,85 @@ SCRIPT_DIR="$(abs_dir "$(dirname -- "${BASH_SOURCE[0]}")")"
 mkdir -p -- "$PROJ_ARG"
 PROJ_DIR="$(abs_dir "$PROJ_ARG")"
 
-VINEFLOWER_JAR="$SCRIPT_DIR/vineflower-1.12.0.jar"
-CFR_JAR="$SCRIPT_DIR/cfr-0.152.jar"
-if [ ! -f "$VINEFLOWER_JAR" ] || [ ! -f "$CFR_JAR" ]; then
-    echo "[ERROR] Missing decompiler JARs in $SCRIPT_DIR (vineflower-1.12.0.jar, cfr-0.152.jar)." >&2
-    exit 1
-fi
+VINEFLOWER_NAME="vineflower-1.12.0.jar"
+VINEFLOWER_URL="https://github.com/Vineflower/vineflower/releases/download/1.12.0/vineflower-1.12.0.jar"
+VINEFLOWER_SHA256="1dfcfe974395734fa467ce620661c7623d05ba83670de0529b1fbd63ff548b9d"
+
+CFR_NAME="cfr-0.152.jar"
+CFR_URL="https://github.com/leibnitz27/cfr/releases/download/0.152/cfr-0.152.jar"
+CFR_SHA256="f686e8f3ded377d7bc87d216a90e9e9512df4156e75b06c655a16648ae8765b2"
+
+CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/j2me-gba-porter/decompilers"
+
+file_sha256() {
+    local target="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$target" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$target" | awk '{print $1}'
+    else
+        echo ""
+    fi
+}
+
+resolve_decompiler_jar() {
+    local name="$1"
+    local url="$2"
+    local expected_sha="$3"
+    local candidate
+
+    for candidate in \
+        "$SCRIPT_DIR/$name" \
+        "${J2ME_GBA_DECOMPILERS_DIR:+${J2ME_GBA_DECOMPILERS_DIR}/$name}" \
+        "$CACHE_DIR/$name" \
+        "${HOME}/EpicTalesCoder/j2me-gba-porter/skills/jar-to-gba-port/scripts/$name"; do
+        if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+
+    if [ "$OFFLINE" -eq 1 ]; then
+        echo "[ERROR] Missing $name (--offline enabled). Place it in $SCRIPT_DIR or set J2ME_GBA_DECOMPILERS_DIR." >&2
+        return 1
+    fi
+
+    mkdir -p -- "$CACHE_DIR"
+    local tmp_file
+    tmp_file="$(mktemp "${CACHE_DIR}/${name}.tmp.XXXXXX")"
+    echo "[INFO] $name not bundled locally; downloading from $url -> $CACHE_DIR/" >&2
+    if command -v curl >/dev/null 2>&1; then
+        if ! curl -fsSL --retry 2 -o "$tmp_file" "$url"; then
+            rm -f -- "$tmp_file"
+            echo "[ERROR] Failed to download $name from $url" >&2
+            return 1
+        fi
+    elif command -v wget >/dev/null 2>&1; then
+        if ! wget -qO "$tmp_file" "$url"; then
+            rm -f -- "$tmp_file"
+            echo "[ERROR] Failed to download $name from $url" >&2
+            return 1
+        fi
+    else
+        rm -f -- "$tmp_file"
+        echo "[ERROR] Neither curl nor wget found to download $name; set J2ME_GBA_DECOMPILERS_DIR." >&2
+        return 1
+    fi
+
+    local actual_sha
+    actual_sha="$(file_sha256 "$tmp_file")"
+    if [ -n "$actual_sha" ] && [ "$actual_sha" != "$expected_sha" ]; then
+        rm -f -- "$tmp_file"
+        echo "[ERROR] SHA-256 mismatch for $name (got $actual_sha, expected $expected_sha)" >&2
+        return 1
+    fi
+    mv -f -- "$tmp_file" "$CACHE_DIR/$name"
+    echo "$CACHE_DIR/$name"
+    return 0
+}
+
+VINEFLOWER_JAR="$(resolve_decompiler_jar "$VINEFLOWER_NAME" "$VINEFLOWER_URL" "$VINEFLOWER_SHA256")" || exit 1
+CFR_JAR="$(resolve_decompiler_jar "$CFR_NAME" "$CFR_URL" "$CFR_SHA256")" || exit 1
 
 if ! unzip -tqq "$JAR_PATH" >/dev/null 2>&1; then
     echo "[WARN] '$JAR_PATH' failed the zip integrity test (unzip -t); extraction may be partial." >&2

@@ -44,11 +44,15 @@ Plugin chuyên biệt cho việc port game **J2ME / Java `.jar`** và demake gam
 
 ## Cài Đặt Nhanh (Antigravity / AI Agent)
 
-- **Cách 1 — Cài trọn bộ Plugin (Khuyên dùng cho Antigravity)**:
-  Chạy `./install.sh` (tự sao chép vào `~/.gemini/config/plugins/j2me-gba-porter/` và lọc bỏ `.git`/`__pycache__`). Plugin tự kích hoạt từ lượt chat tiếp theo.
-- **Cách 2 — Chỉ cài 3 Skill (Dùng chung cho project hoặc agent hỗ trợ Agent Skills)**:
+- **Cách 1 — Cài trọn bộ Plugin ở Local (Khuyên dùng cho Antigravity trên máy cá nhân)**:
+  Chạy `./install.sh` (tự sao chép vào `~/.gemini/config/plugins/j2me-gba-porter/` và lọc bỏ `.git`/`__pycache__`/`.agents`). Plugin tự kích hoạt từ lượt chat tiếp theo.
+- **Cách 2 — Chỉ cài 3 Skill ở Local hoặc cho một Repo dự án**:
   Chạy `./install.sh --skills` (vào `~/.gemini/config/skills/`) hoặc `./install.sh --workspace /duong/dan/project` (vào `.agents/skills/`).
   *(Lưu ý giữ cả 3 thư mục `jar-to-gba-port`, `gba-port-qa-debug` và `mobile-2d-to-gba-demake` đặt cạnh nhau vì các skill tham chiếu chéo bằng đường dẫn tương đối `../jar-to-gba-port/...`).*
+- **Cách 3 — Dùng trong Cloud Session (Antigravity Remote Agents)**:
+  Cloud session không đồng bộ plugin local trong `~/.gemini/config/plugins/`. Có 2 cách dùng trực tiếp trên Cloud:
+  1. **Personal Skills (dùng trên mọi Cloud session của tài khoản):** chạy `./install.sh --cloud-bundle ./cloud-skills` để xuất 3 thư mục skill gọn `< 2 MiB` (bỏ sẵn 2 file `.jar` decompiler — `decompile_jar.sh` tự tải từ GitHub Releases và kiểm tra SHA-256 khi chạy), rồi upload từng thư mục trong **Customizations → Skills → `+ Add Skill`**.
+  2. **Repository Skills (theo dự án):** repo này đã kèm sẵn [`.agents/skills.json`](./.agents/skills.json) trỏ tới `skills/` (hoặc chạy `./install.sh --workspace <repo-game>` để commit `.agents/skills/` thẳng vào repo game) rồi gắn repo vào **Project Settings → Resources → GitHub**.
 
 ## Yêu Cầu Môi Trường Máy Đích
 

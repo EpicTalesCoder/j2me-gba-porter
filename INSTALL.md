@@ -25,13 +25,38 @@ Mở Terminal trong thư mục `j2me-gba-porter/` và chạy 1 trong 3 lệnh sa
   ./install.sh --workspace /duong/dan/toi/project
   ```
 
+- **Xuất gói gọn `< 2 MiB` cho Cloud Session (Personal Skills):**
+  ```bash
+  ./install.sh --cloud-bundle ./cloud-skills
+  ```
+  *(Xuất 3 thư mục `jar-to-gba-port/`, `gba-port-qa-debug/`, `mobile-2d-to-gba-demake/` đã bỏ 2 file `.jar` decompiler để nhỏ hơn giới hạn `2 MiB / 100 file` của Antigravity Cloud Personal Skills; khi chạy trên Cloud, `decompile_jar.sh` tự tải lại Vineflower/CFR từ GitHub Releases và kiểm tra SHA-256.)*
+
 > Chạy `./install.sh --dry-run` để kiểm tra đường dẫn cài đặt và trạng thái toàn bộ công cụ (`arm-none-eabi-g++`, `arm-none-eabi-size`, `grit`, `mmutil`, `gbafix`, `make`, `python3`, `g++`, `java`, `mgba`/`mgba-sdl`/`mgba-qt`, `ffmpeg`/`sox`, `apktool`, `jadx`) cùng biến môi trường `DEVKITPRO`, `DEVKITARM`, `BUTANO` trước khi chép file.
 
 ---
 
-## 2. Cài Đặt Thủ Công (Windows / macOS / Linux)
+## 2. Dùng Trong Cloud Session (Antigravity Remote Agents)
 
-1. **Cho Antigravity (Full Plugin):** copy nguyên thư mục `j2me-gba-porter/` (không cần `.git`) vào:
+Antigravity Cloud session không tự đồng bộ plugin cài ở `~/.gemini/config/plugins/` trên máy cá nhân. Để chạy trên Cloud:
+
+1. **Cách A — Personal Skills (dùng ở mọi Cloud session trên tài khoản):**
+   - Xuất gói gọn bằng `./install.sh --cloud-bundle ./cloud-skills` (mỗi skill `< 600 KB`, đặt cạnh nhau trong `~/.gemini/skills/` khi lên Cloud).
+   - Mở **Customizations → Skills → `+ Add Skill`** trên Antigravity App / web và upload đủ cả 3 thư mục `jar-to-gba-port`, `gba-port-qa-debug`, `mobile-2d-to-gba-demake`.
+2. **Cách B — Repository Skills (theo dự án GitHub):**
+   - Gắn repo `EpicTalesCoder/j2me-gba-porter` (đã có sẵn `.agents/skills.json`) hoặc chạy `./install.sh --workspace <repo-game>` để commit `.agents/skills/` vào repo game rồi gắn repo đó trong **Project Settings → Resources → GitHub**.
+3. **Môi trường build GBA trên Cloud VM (Project Settings → Environment → Setup script):**
+   ```bash
+   sudo apt-get update && sudo apt-get install -y python3-pil mgba-sdl gdb-multiarch xvfb
+   [ -d "$HOME/butano" ] || git clone --depth 1 https://github.com/GValiente/butano "$HOME/butano"
+   docker pull devkitpro/devkitarm:latest
+   ```
+   *(Sau đó build & test ROM thật trên Cloud bằng `BUTANO=$HOME/butano ./scripts/build_and_verify_gba.sh --docker --with-host-tests <project_dir>`.)*
+
+---
+
+## 3. Cài Đặt Thủ Công Ở Local (Windows / macOS / Linux)
+
+1. **Cho Antigravity (Full Plugin):** copy nguyên thư mục `j2me-gba-porter/` (không cần `.git` và `.agents`) vào:
    - macOS/Linux: `~/.gemini/config/plugins/j2me-gba-porter/`
    - Windows: `%USERPROFILE%\.gemini\config\plugins\j2me-gba-porter\`
 2. **Hoặc chỉ dùng 3 Skill (bất kỳ AI Agent hỗ trợ Agent Skills):**
@@ -43,7 +68,7 @@ Mở Terminal trong thư mục `j2me-gba-porter/` và chạy 1 trong 3 lệnh sa
 
 ---
 
-## 3. Công Cụ Cần Cài Trên Máy Đích
+## 4. Công Cụ Cần Cài Trên Máy Đích
 
 ### A. GBA Toolchain & Butano (Bắt buộc để build `.gba`)
 1. Cài **devkitPro** với nhóm gói **`gba-dev`** (cung cấp `devkitARM`, `arm-none-eabi-g++`, `arm-none-eabi-size`, `grit`, `mmutil`, `gbafix`, `gba_rules`).
@@ -75,7 +100,7 @@ Mở Terminal trong thư mục `j2me-gba-porter/` và chạy 1 trong 3 lệnh sa
 
 ---
 
-## 4. Cách Dùng Sau Khi Cài
+## 5. Cách Dùng Sau Khi Cài
 
 Mở cuộc trò chuyện mới trong thư mục chứa file game và chọn prompt phù hợp:
 
