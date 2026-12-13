@@ -140,3 +140,51 @@ Mobile games routinely ship `1280x720`, `1920x1080`, or portrait `1080x1920` tex
 | **Drag-and-Drop Inventory / Equipment** | No drag pointer | Two-step D-Pad cursor: `A` picks item, `D-Pad` moves to target slot, `A` drops/equips, `B` cancels. |
 | **Pinch-to-Zoom / Minimap Tap** | Fixed `240x160` | Toggle Minimap / Pause / Zoom preset via **`Select`** or **`Start`**. |
 | **IAP Shop / Rewarded Video Ads** | Offline ROM | Strip completely; convert paid unlocks into in-game gold/progression milestones. |
+
+---
+
+## 5. Strict Fidelity for Mobile Demakes (`Adapt Hardware, NEVER Invent Content`)
+
+All mobile demakes inherit the zero-tolerance rules `R0`–`R10` in [strict-1to1-fidelity-rules.md](../../jar-to-gba-port/references/strict-1to1-fidelity-rules.md). **Demaking for GBA means adapting presentation and input to GBA hardware — NEVER inventing, replacing, or hallucinating game content.**
+
+### 5.1 Allowed Hardware Adaptations vs Forbidden Content Alterations
+
+| Dimension | ALLOWED & Required GBA Hardware Adaptation | STRICTLY FORBIDDEN Content Alteration |
+| :--- | :--- | :--- |
+| **Visuals & PPU** | Downscale HD sprites to `8x8`–`64x64`, quantize to `4bpp`/`8bpp` (index `0` transparent), `240x160` `Crop`/`PanCamera`/`Fit`, Mode 0 tilemaps, reduce redundant 60fps tween frames to crisp keyframes. | Replacing real extracted sprites/tilesets with invented placeholders or skipping stages/bosses/cutscenes to save effort. |
+| **Controls** | Remap touch joysticks, swipes, drag-and-drop, and skill bars to `D-Pad + A/B/Start/Select + L/R Quick-Wheel` (`GbaInput` + `GbaQuickWheel`). | Dropping original player abilities/commands or rewriting control-gated game states without user sign-off. |
+| **Playable Roster (`R2`)** | Store roster tables as `const`/`constexpr` structs in ROM `.rodata`. | **Inventing extra playable characters, removing real characters, or altering character-select count** (e.g., exposing 3+ characters when the `.apk`/`.ipa` only has 2). |
+| **Maps & Levels (`R3`)** | Convert extracted `.tmx`, RPG Maker `MapXXX.json`, Unity scene tilemaps, or binary `.map`/`.lvl` blobs into compact ROM byte arrays parsed via `ByteReader` / Mode 0 tilemaps. | **Hand-coding fake/approximate demo maps** in C++ instead of converting/parsing the real extracted stages, collision layers, warps, and entity spawns. |
+| **Game States (`R4`)** | Strip Ad SDKs, IAP billing dialogs, social login, and push prompts. | **Inventing, merging, dropping, or reordering core game states** (title, character select, gameplay, pause, inventory/shop, dialog/cutscene, battle, save/load, game over, victory). |
+| **Math, Memory & Audio** | Replace heap containers with `StaticPool`/`bn::vector`, `float` with `bn::fixed`/`FixedQ12`, streamed audio with `16000 Hz` 8-bit mono WAV + tracker BGM (`.mod`/`.xm`/`.s3m`/`.it`), and `PlayerPrefs`/JSON saves with `GbaSave` SRAM (`<= 32 KB`, magic `"JGB1"` + CRC). | Changing combat/economy/physics formulas arbitrarily, ignoring extracted data tables, or shipping `TODO`/`FIXME`/`STUB`/`PLACEHOLDER` code. |
+
+### 5.2 Mandatory Pre-Backend Artifacts (`DEMAKE_SPEC.md` + `PORT_AUDIT_MANIFEST.json`)
+
+Before entering Phases 2–5 of [jar-to-gba-port/SKILL.md](../../jar-to-gba-port/SKILL.md), **BOTH** artifacts MUST exist in `<project_dir>/`:
+
+1. **`<project_dir>/DEMAKE_SPEC.md`**: Documents resolution/camera mapping, sprite/BG/OAM/VRAM/RAM/audio budgets, touch-to-GBA control redesign, stripped mobile SDK bloat, and any unavoidable GBA-forced cuts.
+2. **`<project_dir>/PORT_AUDIT_MANIFEST.json`**: Conforms strictly to [port-audit-manifest-schema.md](../../jar-to-gba-port/references/port-audit-manifest-schema.md) (`"schema_version": "1.0"`):
+   - `"source_type"`: `"apk_2d"` (for `.apk`/`.aab`/`.xapk`/`.apks`) or `"ipa_2d"` (for `.ipa`).
+   - `"playable_characters"`: Exact `exact_count`, `source_evidence` (citing extracted C#/Java/Lua/JSON/AssetRipper data), `cpp_count_symbol`, and complete `entries[]`.
+   - `"game_states"`: Exact `exact_count` and every state's `cpp_enum` + `transitions[]`.
+   - `"maps"`: Exact `exact_count`, `parser_java_ref` (or extracted source parser/format ref), `parser_cpp_ref`, and every map's real extracted `raw_asset` path inside `<project_dir>/demake_assets/`, `width`, `height`, `spawn_count`, and `warp_count`.
+   - `"java_class_inventory"` (required for DEX/LibGDX APKs when `decompiled_java/` exists) and `"binary_assets_inventory"` (accounting for all extracted map/data/table/string/asset files).
+   - `"formulas_and_mechanics"` (with `"verified_vectors": true` once verified by host parity tests) and `"save_schema"`.
+   - `"hardware_deviations"`: **Explicitly lists every GBA-forced cut** (`area`, `original`, `gba_adaptation`, `justification`) for **explicit user approval** before Phase 3 C++ coding starts.
+
+> [!IMPORTANT]
+> **Clean-Room Rule (`WARN_HARD_DEMAKE`):** When demaking compiled-logic engines (Unity IL2CPP, Cocos2d-x C++, Flutter, GameMaker YYC), reimplementing method bodies clean-room is permitted ONLY after user confirmation — but playable character count, map layouts/spawns/warps, UI screens/states, and extracted data tables MUST still match the real source package 1:1. Never pad a clean-room demake with invented characters, fake stages, or unapproved mechanics.
+
+### 5.3 Mandatory Phase 5 Fidelity & Parity Verification
+
+Before declaring any mobile demake complete, you MUST customize `<project_dir>/qa/test_parity.cpp` from [test_parity_template.cpp](../../jar-to-gba-port/resources/qa/test_parity_template.cpp), complete `<project_dir>/FIDELITY_REPORT.md` (zero unchecked `- [ ]` boxes), and pass both automated gates ([verify_port_fidelity.py](../../jar-to-gba-port/scripts/verify_port_fidelity.py) and [build_and_verify_gba.sh](../../jar-to-gba-port/scripts/build_and_verify_gba.sh)) plus [gba-release-checklist.md](../../gba-port-qa-debug/references/gba-release-checklist.md):
+
+```bash
+# 1. Standalone strict fidelity gate (manifest, C++ count symbol, state enums, real map assets, zero TODO/stub/heap/float, FIDELITY_REPORT.md):
+python3 ../../jar-to-gba-port/scripts/verify_port_fidelity.py --strict --project-dir <project_dir>
+
+# 2. Full host parity tests (ASan/UBSan) + strict fidelity gate + GBA ROM build + arm-none-eabi-size budgets + mGBA smoke test:
+../../jar-to-gba-port/scripts/build_and_verify_gba.sh --with-host-tests --fidelity-gate [--docker] <project_dir>
+```
+
+Finally, play-test visually in `mGBA` across **boot -> title -> character select (confirm exact character count) -> real extracted maps -> pause/menus -> SRAM save -> reset -> reload** and record the results in `FIDELITY_REPORT.md`.

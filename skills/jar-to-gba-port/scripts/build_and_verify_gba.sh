@@ -13,8 +13,11 @@ set -euo pipefail
 #       IWRAM 0x03000000 : .iwram .bss .data .init_array .fini_array .iwram0-9 (stacks at the top: __sp_usr 0x03007F00)
 #       EWRAM 0x02000000 : .ewram .sbss (!) .pad  (Butano's BN_DATA_EWRAM_BSS / .sbss lives in EWRAM, not IWRAM)
 
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+
 MODE="gba"
 WITH_HOST_TESTS=0
+FIDELITY_GATE=0
 USE_DOCKER=0
 DOCKER_IMAGE="${GBA_DOCKER_IMAGE:-devkitpro/devkitarm}"
 ALLOW_WARNINGS=0
@@ -30,6 +33,7 @@ Usage: build_and_verify_gba.sh [options] [project_dir] [test_cpp ...]
 Options:
   --host-tests         Run host C++20 unit QA tests (-DHOST_QA_TEST) only; no devkitARM/Butano needed
   --with-host-tests    Run host QA tests first, then build and verify the GBA ROM
+  --fidelity-gate      Run verify_port_fidelity.py --strict on project_dir and fail on any 1:1 violation
   --check-only         Check toolchain/Butano and budget-check an already built ELF/GBA (no build)
   --docker[=IMAGE]     Run make/arm-none-eabi-size inside a devkitARM docker image
                        (default IMAGE: devkitpro/devkitarm, or $GBA_DOCKER_IMAGE). Needs BUTANO or a
@@ -64,6 +68,7 @@ while [ $# -gt 0 ]; do
         -h|--help) usage; exit 0 ;;
         --host-tests) MODE="host_only"; shift ;;
         --with-host-tests) WITH_HOST_TESTS=1; shift ;;
+        --fidelity-gate) FIDELITY_GATE=1; shift ;;
         --check-only) MODE="check_only"; shift ;;
         --docker) USE_DOCKER=1; shift ;;
         --docker=*) USE_DOCKER=1; DOCKER_IMAGE="${1#--docker=}"; shift ;;
@@ -624,7 +629,31 @@ print(f"mGBA smoke test PASSED: booted and ran {frames} frames ({frames / 60.0:.
 PY
 }
 
+# --- 1:1 Port Fidelity Gate ---------------------------------------------------------------------
+
+run_fidelity_gate() {
+    local validator="$SCRIPT_DIR/verify_port_fidelity.py"
+    if [ ! -f "$validator" ]; then
+        echo "[ERROR] Fidelity gate validator not found: $validator" >&2
+        return 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "[ERROR] 'python3' is required to run --fidelity-gate." >&2
+        return 1
+    fi
+    echo "=== Running 1:1 Port Fidelity Gate (verify_port_fidelity.py --strict) ==="
+    python3 "$validator" --strict --project-dir "$PROJ_DIR"
+}
+
 # --- Main ---------------------------------------------------------------------------------------
+
+if [ "$FIDELITY_GATE" -eq 1 ]; then
+    run_fidelity_gate
+elif [ -f "$PROJ_DIR/PORT_AUDIT_MANIFEST.json" ]; then
+    echo "[INFO] PORT_AUDIT_MANIFEST.json found in $PROJ_DIR; pass --fidelity-gate to enforce strict 1:1 fidelity checks."
+else
+    echo "[INFO] PORT_AUDIT_MANIFEST.json not found in $PROJ_DIR; pass --fidelity-gate once audit manifest is ready to enforce 1:1 fidelity."
+fi
 
 if [ "$MODE" = "host_only" ]; then
     run_host_tests

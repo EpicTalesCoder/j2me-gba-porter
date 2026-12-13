@@ -2,14 +2,14 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "j2me-gba-porter",
   "displayName": "J2ME / 2D Mobile to GBA Porter",
-  "version": "1.0.1",
-  "description": "Port J2ME .jar games and demake 2D .apk/.ipa games to Game Boy Advance ROMs with Butano + devkitARM: decompile, grit assets, Vietnamese font, budgets, mGBA QA.",
+  "version": "1.1.0",
+  "description": "Port J2ME .jar & demake 2D .apk/.ipa to GBA ROMs (Butano + devkitARM) with strict 1:1 fidelity gates, grit assets, Vietnamese bitmap font, and mGBA QA.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Port game J2ME .jar trong thư mục này sang GBA ROM (.gba) bằng Butano",
-    "Kiểm tra Feasibility Gate và demake game 2D .apk / .ipa sang GBA dùng backend chung",
-    "Kiểm tra ngân sách IWRAM/EWRAM/VRAM/OAM, lỗi bảng màu grit, font tiếng Việt hoặc chạy thử mGBA cho bản port GBA"
+    "Port 1:1 game J2ME .jar trong thư mục này sang GBA ROM (.gba) bằng Butano kèm PORT_AUDIT_MANIFEST.json và fidelity gate",
+    "Kiểm tra Feasibility Gate và demake game 2D .apk / .ipa sang GBA dùng backend chung (giữ đúng roster, map và state gốc)",
+    "Kiểm tra độ khớp 1:1 (map, state, nhân vật) qua verify_port_fidelity.py --strict, ngân sách RAM/VRAM/OAM và chạy thử mGBA"
   ],
   "author": "EpicTalesCoder",
-  "keywords": ["gba", "game-boy-advance", "butano", "devkitarm", "j2me", "jar", "apk", "porting", "vietnamese"]
+  "keywords": ["gba", "game-boy-advance", "butano", "devkitarm", "j2me", "jar", "apk", "porting", "parity", "vietnamese"]
 }

@@ -1,0 +1,1475 @@
+#!/usr/bin/env python3
+"""Machine-enforced 1:1 Fidelity Gate for J2ME / 2D Mobile -> GBA (Butano) ports.
+
+Validates PORT_AUDIT_MANIFEST.json, C++ source parity against decompiled Java / raw
+assets, anti-shortcut / forbidden GBA runtime patterns, and FIDELITY_REPORT.md sign-off.
+
+Zero external dependencies (Python 3 stdlib only).
+
+Exit codes:
+  0  All fidelity checks passed
+  1  One or more fidelity violations found
+  2  CLI / usage error
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+VALID_SOURCE_TYPES = {"j2me_jar", "apk_2d", "ipa_2d"}
+VALID_JAVA_STATUSES = {"ported", "merged_into", "platform_replaced", "stripped_sms_drm"}
+VALID_ASSET_KINDS = {
+    "map",
+    "sprite",
+    "bg",
+    "audio",
+    "strings",
+    "data",
+    "table",
+    "manifest",
+    "other",
+}
+VALID_ASSET_STATUSES = {"parsed_at_runtime", "converted_offline", "stripped_unused"}
+TRACKED_BINARY_EXTS = {
+    ".map",
+    ".dat",
+    ".bin",
+    ".lvl",
+    ".tmx",
+    ".pak",
+    ".ui",
+    ".str",
+    ".tbl",
+}
+CPP_SOURCE_EXTS = {".h", ".hpp", ".hh", ".c", ".cc", ".cpp", ".cxx", ".inc"}
+FAKE_RAW_ASSET_VALUES = {
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "hardcoded",
+    "inline",
+    "manual",
+    "todo",
+    "tbd",
+    "stub",
+    "placeholder",
+    "dummy",
+    "fake",
+}
+
+SHORTCUT_MARKER_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("TODO", re.compile(r"\bTODO\b", re.IGNORECASE)),
+    ("FIXME", re.compile(r"\bFIXME\b", re.IGNORECASE)),
+    ("XXX", re.compile(r"\bXXX\b", re.IGNORECASE)),
+    ("HACK", re.compile(r"\bHACK\b", re.IGNORECASE)),
+    ("PLACEHOLDER", re.compile(r"\bPLACEHOLDER\b", re.IGNORECASE)),
+    ("STUB", re.compile(r"\bSTUB\b", re.IGNORECASE)),
+    ("NOT IMPLEMENTED", re.compile(r"\bNOT\s+IMPLEMENTED\b", re.IGNORECASE)),
+    ("SIMPLIFIED", re.compile(r"\bSIMPLIFIED\b", re.IGNORECASE)),
+    ("DUMMY_MAP", re.compile(r"\bDUMMY_MAP\b", re.IGNORECASE)),
+    ("FAKE_CHAR", re.compile(r"\bFAKE_CHAR\b", re.IGNORECASE)),
+    ("MOCK_*", re.compile(r"\bMOCK_[A-Za-z0-9_]*", re.IGNORECASE)),
+]
+
+# Forbidden GBA runtime patterns scanned on comment/string-stripped non-HOST_QA_TEST code.
+FORBIDDEN_GBA_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("std::vector (heap)", re.compile(r"\bstd\s*::\s*vector\b")),
+    ("std::string (heap)", re.compile(r"\bstd\s*::\s*string\b")),
+    ("std::map (heap)", re.compile(r"\bstd\s*::\s*map\b")),
+    ("std::unordered_map (heap)", re.compile(r"\bstd\s*::\s*unordered_map\b")),
+    ("std::list (heap)", re.compile(r"\bstd\s*::\s*list\b")),
+    ("std::deque (heap)", re.compile(r"\bstd\s*::\s*deque\b")),
+    ("std::shared_ptr (heap)", re.compile(r"\bstd\s*::\s*shared_ptr\b")),
+    ("std::unique_ptr (heap)", re.compile(r"\bstd\s*::\s*unique_ptr\b")),
+    ("malloc() (heap)", re.compile(r"(?<![.\w>])\bmalloc\s*\(")),
+    ("calloc() (heap)", re.compile(r"(?<![.\w>])\bcalloc\s*\(")),
+    ("realloc() (heap)", re.compile(r"(?<![.\w>])\brealloc\s*\(")),
+    # Match C/std free(ptr), excluding member calls (pool.free / pool->free) and method declarations (bool free(...))
+    (
+        "free() (heap)",
+        re.compile(
+            r"(?<!\.)(?<!->)(?<![A-Za-z0-9_:])(?:(?:std\s*)?::\s*)?(?<![A-Za-z0-9_])free\s*\("
+        ),
+    ),
+    # Match heap `new`, excluding placement new `new (addr) T(...)` while still catching `new (std::nothrow) T`
+    (
+        "operator new (heap)",
+        re.compile(r"\bnew\b(?!\s*\(\s*(?!std\s*::\s*nothrow\b)[^)]+\))"),
+    ),
+    ("throw (exceptions disabled)", re.compile(r"\bthrow\b")),
+    ("dynamic_cast (RTTI disabled)", re.compile(r"\bdynamic_cast\b")),
+    ("float (no GBA FPU)", re.compile(r"\bfloat\b")),
+    ("double (no GBA FPU)", re.compile(r"\bdouble\b")),
+]
+
+# Heuristic to avoid flagging `bool free(const T* ptr)` method declarations (e.g. StaticPool::free).
+FREE_METHOD_DECL_RE = re.compile(
+    r"\b(?:bool|void|int|size_t|uint\d+_t|int\d+_t|auto|inline|virtual|static)\s+free\s*\("
+)
+
+
+@dataclass
+class CheckResult:
+    check_id: str
+    title: str
+    rules: list[str]
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    stats: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def status(self) -> str:
+        if self.errors:
+            return "FAIL"
+        if self.warnings:
+            return "WARN"
+        return "PASS"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.check_id,
+            "title": self.title,
+            "rules": self.rules,
+            "status": self.status,
+            "errors": self.errors,
+            "warnings": self.warnings,
+            "stats": self.stats,
+        }
+
+
+@dataclass
+class PreprocessedCppFile:
+    rel_path: str
+    raw_lines: list[str]
+    code_lines: list[str]  # comments & literal interiors stripped, 1:1 line count
+    host_only_mask: list[bool]  # True for lines inside HOST_QA_TEST / !GBA_TARGET blocks
+
+
+def is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def is_non_empty_str(val: Any) -> bool:
+    return isinstance(val, str) and len(val.strip()) > 0
+
+
+def normalize_rel_path(raw: str) -> str:
+    p = raw.strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    p = p.lstrip("/")
+    for prefix in ("decompiled_java/raw_assets/", "raw_assets/", "demake_assets/"):
+        if p.startswith(prefix):
+            p = p[len(prefix) :]
+            break
+    return p
+
+
+def strip_cpp_comments_and_literals(source: str) -> list[str]:
+    """Strip C/C++ comments and string/char literal bodies while preserving exact line numbers."""
+    n = len(source)
+    i = 0
+    out: list[str] = []
+    mode = "NORMAL"
+    raw_end = ""
+
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+
+        if mode == "NORMAL":
+            if ch == "/" and nxt == "/":
+                out.append("  ")
+                i += 2
+                mode = "LINE_COMMENT"
+                continue
+            if ch == "/" and nxt == "*":
+                out.append("  ")
+                i += 2
+                mode = "BLOCK_COMMENT"
+                continue
+            # C++ raw string literal: [u8|u|U|L]?R"delim(...)delim"
+            if ch == "R" and nxt == '"':
+                prev = source[i - 1] if i > 0 else " "
+                if not (prev.isalnum() or prev == "_"):
+                    paren_pos = source.find("(", i + 2)
+                    if paren_pos != -1 and paren_pos - (i + 2) <= 16:
+                        delim = source[i + 2 : paren_pos]
+                        if not any(c in delim for c in " \t\r\n()\\"):
+                            raw_end = ")" + delim + '"'
+                            out.append('""')
+                            i = paren_pos + 1
+                            mode = "RAW_STRING"
+                            continue
+            if ch == '"':
+                out.append('"')
+                i += 1
+                mode = "STRING"
+                continue
+            if ch == "'":
+                out.append("'")
+                i += 1
+                mode = "CHAR"
+                continue
+            out.append(ch)
+            i += 1
+        elif mode == "LINE_COMMENT":
+            if ch == "\n":
+                out.append("\n")
+                mode = "NORMAL"
+            else:
+                out.append(" ")
+            i += 1
+        elif mode == "BLOCK_COMMENT":
+            if ch == "*" and nxt == "/":
+                out.append("  ")
+                i += 2
+                mode = "NORMAL"
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+        elif mode == "STRING":
+            if ch == "\\" and i + 1 < n:
+                if nxt == "\n":
+                    out.append(" \n")
+                else:
+                    out.append("  ")
+                i += 2
+            elif ch == '"':
+                out.append('"')
+                i += 1
+                mode = "NORMAL"
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+                mode = "NORMAL"
+            else:
+                out.append(" ")
+                i += 1
+        elif mode == "CHAR":
+            if ch == "\\" and i + 1 < n:
+                if nxt == "\n":
+                    out.append(" \n")
+                else:
+                    out.append("  ")
+                i += 2
+            elif ch == "'":
+                out.append("'")
+                i += 1
+                mode = "NORMAL"
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+                mode = "NORMAL"
+            else:
+                out.append(" ")
+                i += 1
+        elif mode == "RAW_STRING":
+            if source.startswith(raw_end, i):
+                i += len(raw_end)
+                mode = "NORMAL"
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                i += 1
+
+    stripped = "".join(out)
+    return stripped.splitlines()
+
+
+def classify_pp_guard(directive: str, expr: str) -> tuple[str, bool]:
+    """Classify a preprocessor #if/#ifdef/#ifndef/#elif guard as HOST_POS, GBA_POS, or OTHER."""
+    if directive == "ifdef":
+        tok = expr.strip().split()[0] if expr.strip() else ""
+        if tok == "HOST_QA_TEST":
+            return ("HOST_POS", True)
+        if tok == "GBA_TARGET":
+            return ("GBA_POS", False)
+        return ("OTHER", False)
+    if directive == "ifndef":
+        tok = expr.strip().split()[0] if expr.strip() else ""
+        if tok == "HOST_QA_TEST":
+            return ("GBA_POS", False)
+        if tok == "GBA_TARGET":
+            return ("HOST_POS", True)
+        return ("OTHER", False)
+
+    # #if / #elif
+    if re.search(r"!\s*defined\s*\(\s*HOST_QA_TEST\s*\)", expr):
+        return ("GBA_POS", False)
+    if re.search(r"\bdefined\s*\(\s*HOST_QA_TEST\s*\)", expr):
+        return ("HOST_POS", True)
+    if re.search(r"!\s*defined\s*\(\s*GBA_TARGET\s*\)", expr):
+        return ("HOST_POS", True)
+    if re.search(r"\bdefined\s*\(\s*GBA_TARGET\s*\)", expr):
+        return ("GBA_POS", False)
+    return ("OTHER", False)
+
+
+def compute_host_only_mask(code_lines: list[str]) -> list[bool]:
+    """Track #if/#ifdef/#ifndef/#elif/#else/#endif blocks for HOST_QA_TEST / !GBA_TARGET."""
+    stack: list[tuple[str, bool]] = []
+    mask: list[bool] = []
+    pp_re = re.compile(r"^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
+
+    for line in code_lines:
+        m = pp_re.match(line)
+        if m:
+            directive, rest = m.group(1), m.group(2)
+            if directive in ("if", "ifdef", "ifndef"):
+                stack.append(classify_pp_guard(directive, rest))
+            elif directive == "elif":
+                if stack:
+                    stack[-1] = classify_pp_guard("if", rest)
+            elif directive == "else":
+                if stack:
+                    kind, active = stack[-1]
+                    if kind == "HOST_POS":
+                        stack[-1] = (kind, False)
+                    elif kind == "GBA_POS":
+                        stack[-1] = (kind, True)
+                    else:
+                        stack[-1] = (kind, active)
+            elif directive == "endif":
+                if stack:
+                    stack.pop()
+            mask.append(any(frame[1] for frame in stack))
+        else:
+            mask.append(any(frame[1] for frame in stack))
+    return mask
+
+
+def collect_cpp_files(project_dir: Path) -> list[PreprocessedCppFile]:
+    """Collect and preprocess all C/C++ source/header files under src/ (and include/ if present)."""
+    results: list[PreprocessedCppFile] = []
+    search_dirs: list[Path] = []
+    for sub in ("src", "include"):
+        candidate = project_dir / sub
+        if candidate.is_dir():
+            search_dirs.append(candidate)
+
+    seen: set[Path] = set()
+    for root_dir in search_dirs:
+        for dirpath, dirnames, filenames in os.walk(root_dir):
+            dirnames.sort()
+            for fname in sorted(filenames):
+                fpath = Path(dirpath) / fname
+                if fpath.suffix.lower() not in CPP_SOURCE_EXTS:
+                    continue
+                resolved = fpath.resolve()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                try:
+                    content = fpath.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                raw_lines = content.splitlines()
+                code_lines = strip_cpp_comments_and_literals(content)
+                # Pad if trailing newline differs slightly
+                while len(code_lines) < len(raw_lines):
+                    code_lines.append("")
+                host_mask = compute_host_only_mask(code_lines)
+                rel = fpath.relative_to(project_dir).as_posix()
+                results.append(
+                    PreprocessedCppFile(
+                        rel_path=rel,
+                        raw_lines=raw_lines,
+                        code_lines=code_lines,
+                        host_only_mask=host_mask,
+                    )
+                )
+    return results
+
+
+def find_raw_assets_roots(project_dir: Path) -> list[Path]:
+    roots: list[Path] = []
+    for rel in ("decompiled_java/raw_assets", "demake_assets"):
+        p = project_dir / rel
+        if p.is_dir():
+            roots.append(p)
+    return roots
+
+
+def parse_cpp_int_literal(token: str) -> int:
+    return int(token, 16) if token.lower().startswith("0x") else int(token, 10)
+
+
+def check_1_manifest_schema(
+    manifest_path: Path, strict: bool
+) -> tuple[CheckResult, dict[str, Any] | None]:
+    res = CheckResult(
+        check_id="check_1_manifest_schema",
+        title="Manifest Schema & Internal Integrity",
+        rules=["R1", "R5", "R7", "R9"],
+    )
+    if not manifest_path.is_file():
+        res.errors.append(
+            f"Missing audit manifest: {manifest_path} (MUST be created before Phase 3 coding)."
+        )
+        return res, None
+
+    try:
+        raw_text = manifest_path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except (OSError, json.JSONDecodeError) as exc:
+        res.errors.append(f"Invalid JSON in {manifest_path}: {exc}")
+        return res, None
+
+    if not isinstance(data, dict):
+        res.errors.append("Manifest root must be a JSON object.")
+        return res, None
+
+    if data.get("schema_version") != "1.0":
+        res.errors.append(
+            f"schema_version must be '1.0' (got {data.get('schema_version')!r})."
+        )
+
+    if not is_non_empty_str(data.get("game_title")):
+        res.errors.append("game_title must be a non-empty string.")
+
+    src_type = data.get("source_type")
+    if src_type not in VALID_SOURCE_TYPES:
+        res.errors.append(
+            f"source_type must be one of {sorted(VALID_SOURCE_TYPES)} (got {src_type!r})."
+        )
+
+    if not is_non_empty_str(data.get("source_file")):
+        res.errors.append("source_file must be a non-empty string.")
+
+    orig_res = data.get("original_resolution")
+    if not isinstance(orig_res, dict):
+        res.errors.append("original_resolution must be an object {'width': int>0, 'height': int>0}.")
+    else:
+        w, h = orig_res.get("width"), orig_res.get("height")
+        if not is_strict_int(w) or w <= 0 or not is_strict_int(h) or h <= 0:
+            res.errors.append(
+                f"original_resolution must have positive integer width & height (got {orig_res!r})."
+            )
+
+    tick_ms = data.get("tick_ms")
+    if not is_strict_int(tick_ms) or tick_ms <= 0:
+        res.errors.append(f"tick_ms must be a positive integer (got {tick_ms!r}).")
+
+    # formulas_and_mechanics validation
+    formulas = data.get("formulas_and_mechanics")
+    if formulas is None:
+        msg = "Missing 'formulas_and_mechanics' array in manifest."
+        if strict:
+            res.errors.append(msg)
+        else:
+            res.warnings.append(msg)
+    elif not isinstance(formulas, list):
+        res.errors.append("'formulas_and_mechanics' must be an array.")
+    else:
+        unverified = 0
+        for idx, entry in enumerate(formulas):
+            if not isinstance(entry, dict):
+                res.errors.append(f"formulas_and_mechanics[{idx}] must be an object.")
+                continue
+            for req_k in ("name", "java_ref", "cpp_ref"):
+                if not is_non_empty_str(entry.get(req_k)):
+                    res.errors.append(
+                        f"formulas_and_mechanics[{idx}].{req_k} must be a non-empty string."
+                    )
+            vv = entry.get("verified_vectors")
+            if not isinstance(vv, bool):
+                res.errors.append(
+                    f"formulas_and_mechanics[{idx}].verified_vectors must be a boolean."
+                )
+            elif not vv:
+                unverified += 1
+                msg = (
+                    f"Formula '{entry.get('name', idx)}' has verified_vectors=false "
+                    "(golden vector test not yet verified)."
+                )
+                if strict:
+                    res.errors.append(msg)
+                else:
+                    res.warnings.append(msg)
+        res.stats["formulas_count"] = len(formulas)
+        res.stats["formulas_unverified"] = unverified
+
+    # save_schema validation
+    save_schema = data.get("save_schema")
+    if save_schema is None:
+        msg = "Missing 'save_schema' object in manifest."
+        if strict:
+            res.errors.append(msg)
+        else:
+            res.warnings.append(msg)
+    elif not isinstance(save_schema, dict):
+        res.errors.append("'save_schema' must be an object.")
+    else:
+        rs = save_schema.get("record_stores")
+        if not isinstance(rs, list) or any(not is_non_empty_str(x) for x in rs):
+            res.errors.append("save_schema.record_stores must be a list of non-empty strings.")
+        slots = save_schema.get("sram_slots")
+        if not is_strict_int(slots) or slots < 0 or slots > 4:
+            res.errors.append(f"save_schema.sram_slots must be an integer in 0..4 (got {slots!r}).")
+        magic = save_schema.get("magic")
+        if is_strict_int(slots) and slots > 0:
+            if not isinstance(magic, str) or len(magic) != 4:
+                res.errors.append(
+                    f"save_schema.magic must be a 4-char string (e.g. 'JGB1') when sram_slots > 0 (got {magic!r})."
+                )
+        fields = save_schema.get("fields")
+        if not isinstance(fields, list):
+            res.errors.append("save_schema.fields must be an array.")
+        else:
+            for idx, fitem in enumerate(fields):
+                if is_non_empty_str(fitem):
+                    continue
+                if isinstance(fitem, dict) and is_non_empty_str(fitem.get("name")) and is_non_empty_str(fitem.get("type")):
+                    continue
+                res.errors.append(
+                    f"save_schema.fields[{idx}] must be a non-empty string or object with 'name' and 'type'."
+                )
+
+    # hardware_deviations validation (may be empty [])
+    hw_devs = data.get("hardware_deviations")
+    if hw_devs is None:
+        msg = "Missing 'hardware_deviations' array in manifest (use [] if none)."
+        if strict:
+            res.errors.append(msg)
+        else:
+            res.warnings.append(msg)
+    elif not isinstance(hw_devs, list):
+        res.errors.append("'hardware_deviations' must be an array.")
+    else:
+        for idx, dev in enumerate(hw_devs):
+            if not isinstance(dev, dict):
+                res.errors.append(f"hardware_deviations[{idx}] must be an object.")
+                continue
+            for req_k in ("area", "original", "gba_adaptation", "justification"):
+                if not is_non_empty_str(dev.get(req_k)):
+                    res.errors.append(
+                        f"hardware_deviations[{idx}].{req_k} must be a non-empty string."
+                    )
+        res.stats["hardware_deviations_count"] = len(hw_devs)
+
+    res.stats["game_title"] = data.get("game_title")
+    res.stats["source_type"] = src_type
+    return res, data
+
+
+def check_2_playable_characters(
+    manifest: dict[str, Any], cpp_files: list[PreprocessedCppFile], strict: bool
+) -> CheckResult:
+    res = CheckResult(
+        check_id="check_2_playable_characters",
+        title="Playable Character Roster Parity",
+        rules=["R2"],
+    )
+    pc = manifest.get("playable_characters")
+    if not isinstance(pc, dict):
+        res.errors.append("Missing or invalid 'playable_characters' object in manifest.")
+        return res
+
+    exact_count = pc.get("exact_count")
+    if not is_strict_int(exact_count) or exact_count < 1:
+        res.errors.append(
+            f"playable_characters.exact_count must be an integer >= 1 (got {exact_count!r})."
+        )
+        return res
+
+    if not is_non_empty_str(pc.get("source_evidence")):
+        res.errors.append(
+            "playable_characters.source_evidence must cite exact decompiled file:line proving exact_count."
+        )
+
+    entries = pc.get("entries")
+    if not isinstance(entries, list):
+        res.errors.append("playable_characters.entries must be an array.")
+        return res
+
+    if len(entries) != exact_count:
+        res.errors.append(
+            f"playable_characters.entries has {len(entries)} item(s), "
+            f"but exact_count is {exact_count} (roster mismatch!)."
+        )
+
+    seen_ids: set[int] = set()
+    seen_names: set[str] = set()
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            res.errors.append(f"playable_characters.entries[{idx}] must be an object.")
+            continue
+        cid = entry.get("id")
+        if not is_strict_int(cid):
+            res.errors.append(f"playable_characters.entries[{idx}].id must be an integer.")
+        elif cid in seen_ids:
+            res.errors.append(f"Duplicate playable_characters id: {cid}.")
+        else:
+            seen_ids.add(cid)
+
+        name = entry.get("name")
+        if not is_non_empty_str(name):
+            res.errors.append(f"playable_characters.entries[{idx}].name must be a non-empty string.")
+        else:
+            norm_name = name.strip().lower()
+            if norm_name in seen_names:
+                res.errors.append(f"Duplicate playable_characters name: {name!r}.")
+            else:
+                seen_names.add(norm_name)
+
+        for req_k in ("java_ref", "cpp_ref"):
+            if not is_non_empty_str(entry.get(req_k)):
+                res.errors.append(
+                    f"playable_characters.entries[{idx}].{req_k} must be a non-empty string."
+                )
+
+    res.stats["exact_count"] = exact_count
+    res.stats["entries_count"] = len(entries)
+
+    cpp_symbol = pc.get("cpp_count_symbol")
+    if not is_non_empty_str(cpp_symbol):
+        msg = (
+            "playable_characters.cpp_count_symbol is not set; set it (e.g. 'kPlayableCharacterCount') "
+            "to machine-verify C++ roster count against exact_count."
+        )
+        if strict:
+            res.errors.append(msg)
+        else:
+            res.warnings.append(msg)
+        return res
+
+    sym = cpp_symbol.strip()
+    leaf = sym.split("::")[-1].strip()
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", leaf):
+        res.errors.append(f"playable_characters.cpp_count_symbol is not a valid C++ identifier: {sym!r}.")
+        return res
+
+    escaped_leaf = re.escape(leaf)
+    escaped_full = re.escape(sym)
+    sym_use_re = re.compile(rf"\b(?:{escaped_full}|{escaped_leaf})\b")
+
+    # Numeric definition patterns:
+    # 1) #define SYM 2  /  #define SYM (2u)
+    macro_re = re.compile(
+        rf"^\s*#\s*define\s+{escaped_leaf}\s+\(?\s*(0[xX][0-9a-fA-F]+|\d+)(?:[uUlLzZ]*)\s*\)?(?:\s|$)"
+    )
+    # 2) constexpr/const ... SYM = 2;  or SYM{2};  or SYM(2);  or static_cast<...>(2);
+    const_re = re.compile(
+        rf"\b(?:constexpr|const|constinit)\b[^;=\n]*\b{escaped_leaf}\s*"
+        rf"(?:=\s*(?:static_cast\s*<[^>]+>\s*)?\(?\s*(0[xX][0-9a-fA-F]+|\d+)(?:[uUlLzZ]*)\s*\)?"
+        rf"|\{{\s*(0[xX][0-9a-fA-F]+|\d+)(?:[uUlLzZ]*)\s*\}}"
+        rf"|\(\s*(0[xX][0-9a-fA-F]+|\d+)(?:[uUlLzZ]*)\s*\))\s*;"
+    )
+    # 3) Enumerator inside enum: SYM = 2, or SYM = 2 }
+    enum_re = re.compile(
+        rf"(?:^|[\{{,\s])\b{escaped_leaf}\s*=\s*\(?\s*(0[xX][0-9a-fA-F]+|\d+)(?:[uUlLzZ]*)\s*\)?\s*(?:,|\}}|$)"
+    )
+
+    found_any = False
+    numeric_defs: list[tuple[str, int, int]] = []
+    for cf in cpp_files:
+        for idx, line in enumerate(cf.code_lines):
+            if cf.host_only_mask[idx]:
+                continue
+            if not sym_use_re.search(line):
+                continue
+            found_any = True
+
+            m = macro_re.search(line)
+            if m:
+                numeric_defs.append((cf.rel_path, idx + 1, parse_cpp_int_literal(m.group(1))))
+                continue
+            m = const_re.search(line)
+            if m:
+                lit = m.group(1) or m.group(2) or m.group(3)
+                numeric_defs.append((cf.rel_path, idx + 1, parse_cpp_int_literal(lit)))
+                continue
+            m = enum_re.search(line)
+            if m:
+                numeric_defs.append((cf.rel_path, idx + 1, parse_cpp_int_literal(m.group(1))))
+
+    res.stats["cpp_count_symbol"] = sym
+    res.stats["cpp_numeric_definitions"] = [
+        {"file": f, "line": ln, "value": v} for f, ln, v in numeric_defs
+    ]
+
+    if not found_any:
+        res.errors.append(
+            f"C++ playable character count symbol '{sym}' was NOT found in src/ "
+            "(define e.g. `static constexpr int kPlayableCharacterCount = ...;`)."
+        )
+    else:
+        for fpath, lineno, val in numeric_defs:
+            if val != exact_count:
+                res.errors.append(
+                    f"Playable character count MISMATCH: C++ symbol '{sym}' is {val} at "
+                    f"{fpath}:{lineno}, but manifest exact_count is {exact_count}! "
+                    "(Do NOT invent extra playable characters or drop original ones.)"
+                )
+        if not numeric_defs and strict:
+            res.warnings.append(
+                f"C++ symbol '{sym}' was referenced in src/ but no literal numeric definition "
+                "(`constexpr`/`const`/`#define`/enum) was parsed; verify its value manually."
+            )
+
+    return res
+
+
+def check_3_game_states(
+    manifest: dict[str, Any], cpp_files: list[PreprocessedCppFile]
+) -> CheckResult:
+    res = CheckResult(
+        check_id="check_3_game_states",
+        title="Game State Machine Parity",
+        rules=["R4"],
+    )
+    gs = manifest.get("game_states")
+    if not isinstance(gs, dict):
+        res.errors.append("Missing or invalid 'game_states' object in manifest.")
+        return res
+
+    exact_count = gs.get("exact_count")
+    if not is_strict_int(exact_count) or exact_count < 1:
+        res.errors.append(f"game_states.exact_count must be an integer >= 1 (got {exact_count!r}).")
+        return res
+
+    if not is_non_empty_str(gs.get("source_evidence")):
+        res.errors.append("game_states.source_evidence must cite decompiled state machine file:line.")
+
+    entries = gs.get("entries")
+    if not isinstance(entries, list):
+        res.errors.append("game_states.entries must be an array.")
+        return res
+
+    if len(entries) != exact_count:
+        res.errors.append(
+            f"game_states.entries has {len(entries)} item(s), but exact_count is {exact_count}."
+        )
+
+    seen_ids: set[int] = set()
+    seen_names: set[str] = set()
+    seen_enums: set[str] = set()
+    declared_targets: set[str] = set()
+    cpp_enums_to_verify: list[tuple[str, str]] = []
+
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            res.errors.append(f"game_states.entries[{idx}] must be an object.")
+            continue
+
+        sid = entry.get("id")
+        if not is_strict_int(sid):
+            res.errors.append(f"game_states.entries[{idx}].id must be an integer.")
+        elif sid in seen_ids:
+            res.errors.append(f"Duplicate game_states id: {sid}.")
+        else:
+            seen_ids.add(sid)
+
+        name = entry.get("name")
+        if not is_non_empty_str(name):
+            res.errors.append(f"game_states.entries[{idx}].name must be a non-empty string.")
+        else:
+            norm = name.strip().lower()
+            if norm in seen_names:
+                res.errors.append(f"Duplicate game_states name: {name!r}.")
+            else:
+                seen_names.add(norm)
+            declared_targets.add(name.strip())
+
+        if not is_non_empty_str(entry.get("java_ref")):
+            res.errors.append(f"game_states.entries[{idx}].java_ref must be a non-empty string.")
+
+        cpp_enum = entry.get("cpp_enum")
+        if not is_non_empty_str(cpp_enum):
+            res.errors.append(f"game_states.entries[{idx}].cpp_enum must be a non-empty string.")
+        else:
+            ce = cpp_enum.strip()
+            if ce in seen_enums:
+                res.errors.append(f"Duplicate game_states cpp_enum: {ce!r}.")
+            else:
+                seen_enums.add(ce)
+                cpp_enums_to_verify.append((name.strip() if is_non_empty_str(name) else str(idx), ce))
+            declared_targets.add(ce)
+
+        # Support canonical `terminal` and fallback alias `is_terminal`
+        is_term = bool(entry.get("terminal", entry.get("is_terminal", False)))
+        transitions = entry.get("transitions")
+        if not isinstance(transitions, list):
+            res.errors.append(f"game_states.entries[{idx}].transitions must be an array of strings.")
+        else:
+            if not is_term and len(transitions) == 0:
+                res.errors.append(
+                    f"Non-terminal game state '{name}' has empty transitions[] "
+                    "(set '\"terminal\": true' only for genuine terminal states)."
+                )
+            for t_idx, target in enumerate(transitions):
+                if not is_non_empty_str(target):
+                    res.errors.append(
+                        f"game_states.entries[{idx}].transitions[{t_idx}] must be a non-empty string."
+                    )
+
+    # Warn if identifier-like transition targets don't match any declared state name/cpp_enum
+    ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_:]*$")
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("transitions"), list):
+            continue
+        for target in entry["transitions"]:
+            if isinstance(target, str):
+                t = target.strip()
+                if t and ident_re.match(t) and t not in declared_targets:
+                    res.warnings.append(
+                        f"State '{entry.get('name')}' lists transition target '{t}' which is not "
+                        "in game_states.entries (check spelling or missing state)."
+                    )
+
+    # Build combined non-host code corpus for fast enum lookup
+    non_host_corpus = "\n".join(
+        line
+        for cf in cpp_files
+        for idx, line in enumerate(cf.code_lines)
+        if not cf.host_only_mask[idx]
+    )
+
+    missing_enums = 0
+    for state_name, ce in cpp_enums_to_verify:
+        # Match e.g. `GameState::Title` allowing optional whitespace around `::`
+        parts = [re.escape(p.strip()) for p in ce.split("::") if p.strip()]
+        pattern = r"\b" + r"\s*::\s*".join(parts) + r"\b"
+        if not re.search(pattern, non_host_corpus):
+            missing_enums += 1
+            res.errors.append(
+                f"Game state '{state_name}' declares cpp_enum '{ce}', but '{ce}' was NOT found "
+                "in src/ (missing state handler or skipped state!)."
+            )
+
+    res.stats["exact_count"] = exact_count
+    res.stats["entries_count"] = len(entries)
+    res.stats["missing_cpp_enums"] = missing_enums
+    return res
+
+
+def check_4_maps(
+    manifest: dict[str, Any], project_dir: Path, strict: bool
+) -> CheckResult:
+    res = CheckResult(
+        check_id="check_4_maps",
+        title="Map / Level Parity & Raw Asset Provenance",
+        rules=["R3"],
+    )
+    maps = manifest.get("maps")
+    if not isinstance(maps, dict):
+        res.errors.append("Missing or invalid 'maps' object in manifest.")
+        return res
+
+    exact_count = maps.get("exact_count")
+    if not is_strict_int(exact_count) or exact_count < 1:
+        res.errors.append(f"maps.exact_count must be an integer >= 1 (got {exact_count!r}).")
+        return res
+
+    for req_k in ("source_evidence", "parser_java_ref", "parser_cpp_ref"):
+        if not is_non_empty_str(maps.get(req_k)):
+            res.errors.append(f"maps.{req_k} must be a non-empty string.")
+
+    # Verify parser_cpp_ref file exists if it begins with a project-relative src/ or include/ path
+    p_cpp = maps.get("parser_cpp_ref")
+    if is_non_empty_str(p_cpp):
+        first_tok = p_cpp.strip().split()[0]
+        file_part = first_tok.split("::")[0].split(":")[0]
+        if (file_part.startswith("src/") or file_part.startswith("include/")) and Path(
+            file_part
+        ).suffix.lower() in CPP_SOURCE_EXTS:
+            if not (project_dir / file_part).is_file():
+                msg = f"maps.parser_cpp_ref points to missing file: {file_part}"
+                if strict:
+                    res.errors.append(msg)
+                else:
+                    res.warnings.append(msg)
+
+    entries = maps.get("entries")
+    if not isinstance(entries, list):
+        res.errors.append("maps.entries must be an array.")
+        return res
+
+    if len(entries) != exact_count:
+        res.errors.append(
+            f"maps.entries has {len(entries)} item(s), but exact_count is {exact_count}."
+        )
+
+    raw_roots = find_raw_assets_roots(project_dir)
+    seen_ids: set[int] = set()
+    missing_raw_assets = 0
+
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            res.errors.append(f"maps.entries[{idx}] must be an object.")
+            continue
+
+        mid = entry.get("id")
+        if not is_strict_int(mid):
+            res.errors.append(f"maps.entries[{idx}].id must be an integer.")
+        elif mid in seen_ids:
+            res.errors.append(f"Duplicate maps id: {mid}.")
+        else:
+            seen_ids.add(mid)
+
+        mname = entry.get("name")
+        if not is_non_empty_str(mname):
+            res.errors.append(f"maps.entries[{idx}].name must be a non-empty string.")
+
+        w = entry.get("width")
+        h = entry.get("height")
+        if not is_strict_int(w) or w <= 0:
+            res.errors.append(f"maps.entries[{idx}].width must be an integer > 0 (got {w!r}).")
+        if not is_strict_int(h) or h <= 0:
+            res.errors.append(f"maps.entries[{idx}].height must be an integer > 0 (got {h!r}).")
+
+        for opt_k in ("spawn_count", "warp_count"):
+            if opt_k not in entry:
+                msg = f"maps.entries[{idx}].{opt_k} is missing (expected integer >= 0)."
+                if strict:
+                    res.errors.append(msg)
+                else:
+                    res.warnings.append(msg)
+            elif not is_strict_int(entry[opt_k]) or entry[opt_k] < 0:
+                res.errors.append(
+                    f"maps.entries[{idx}].{opt_k} must be an integer >= 0 (got {entry[opt_k]!r})."
+                )
+
+        raw_asset = entry.get("raw_asset")
+        if not is_non_empty_str(raw_asset):
+            res.errors.append(
+                f"maps.entries[{idx}].raw_asset must be a non-empty path to an extracted original map file."
+            )
+            continue
+
+        if raw_asset.strip().lower() in FAKE_RAW_ASSET_VALUES:
+            res.errors.append(
+                f"Map '{mname}' (id={mid}) has forbidden fake raw_asset '{raw_asset}' "
+                "(hand-coded/placeholder maps are strictly prohibited!)."
+            )
+            continue
+
+        if raw_roots:
+            rel_asset = normalize_rel_path(raw_asset)
+            found = False
+            for root in raw_roots:
+                try:
+                    candidate = (root / rel_asset).resolve()
+                    root_resolved = root.resolve()
+                    if candidate.is_file() and (
+                        candidate == root_resolved or root_resolved in candidate.parents
+                    ):
+                        found = True
+                        break
+                except OSError:
+                    continue
+            if not found:
+                missing_raw_assets += 1
+                roots_desc = ", ".join(r.relative_to(project_dir).as_posix() for r in raw_roots)
+                res.errors.append(
+                    f"Map '{mname}' (id={mid}) references raw_asset '{raw_asset}' which does NOT "
+                    f"exist under [{roots_desc}] (maps must be parsed from REAL extracted assets!)."
+                )
+
+    res.stats["exact_count"] = exact_count
+    res.stats["entries_count"] = len(entries)
+    res.stats["raw_assets_roots_checked"] = [
+        r.relative_to(project_dir).as_posix() for r in raw_roots
+    ]
+    res.stats["missing_raw_assets"] = missing_raw_assets
+    return res
+
+
+def check_5_java_class_accounting(
+    manifest: dict[str, Any], project_dir: Path, skip_decompiled: bool, strict: bool
+) -> CheckResult:
+    res = CheckResult(
+        check_id="check_5_java_class_accounting",
+        title="100% Java Class Accounting",
+        rules=["R1"],
+    )
+    inv = manifest.get("java_class_inventory")
+    if not isinstance(inv, list):
+        res.errors.append("Missing or invalid 'java_class_inventory' array in manifest.")
+        return res
+
+    if manifest.get("source_type") == "j2me_jar" and len(inv) == 0:
+        res.errors.append("java_class_inventory must not be empty for source_type='j2me_jar'.")
+
+    seen_classes: set[str] = set()
+    inv_fqcn: set[str] = set()
+    inv_simple: set[str] = set()
+
+    for idx, entry in enumerate(inv):
+        if not isinstance(entry, dict):
+            res.errors.append(f"java_class_inventory[{idx}] must be an object.")
+            continue
+        cname = entry.get("class_name")
+        if not is_non_empty_str(cname):
+            res.errors.append(f"java_class_inventory[{idx}].class_name must be a non-empty string.")
+        else:
+            norm = cname.strip()
+            if norm.endswith(".java"):
+                norm = norm[:-5]
+            norm = norm.replace("\\", "/").replace("/", ".").strip(".")
+            if norm in seen_classes:
+                res.errors.append(f"Duplicate java_class_inventory class_name: {cname!r}.")
+            else:
+                seen_classes.add(norm)
+            inv_fqcn.add(norm)
+            if "." not in norm:
+                inv_simple.add(norm)
+
+        status = entry.get("status")
+        if status not in VALID_JAVA_STATUSES:
+            res.errors.append(
+                f"java_class_inventory[{idx}].status must be one of "
+                f"{sorted(VALID_JAVA_STATUSES)} (got {status!r})."
+            )
+        if not is_non_empty_str(entry.get("target")):
+            res.errors.append(f"java_class_inventory[{idx}].target must be a non-empty string.")
+        if not is_non_empty_str(entry.get("notes")):
+            res.errors.append(f"java_class_inventory[{idx}].notes must be a non-empty string.")
+
+    res.stats["inventory_entries"] = len(inv)
+
+    if skip_decompiled:
+        res.stats["decompiled_check_skipped"] = True
+        return res
+
+    # Prefer src_vineflower (preserves exact obfuscated case); fall back to src_cfr.
+    scan_root: Path | None = None
+    java_files: list[Path] = []
+    for sub in ("decompiled_java/src_vineflower", "decompiled_java/src_cfr"):
+        cand = project_dir / sub
+        if cand.is_dir():
+            found = sorted(cand.rglob("*.java"))
+            if found:
+                scan_root = cand
+                java_files = found
+                break
+
+    if scan_root is None:
+        res.stats["decompiled_source_dir"] = None
+        return res
+
+    res.stats["decompiled_source_dir"] = scan_root.relative_to(project_dir).as_posix()
+    res.stats["decompiled_java_files"] = len(java_files)
+
+    # Count how many decompiled files share each simple stem so unqualified names aren't ambiguous
+    simple_counts: dict[str, int] = {}
+    parsed_files: list[tuple[str, str, str]] = []
+    for jf in java_files:
+        rel = jf.relative_to(scan_root).as_posix()
+        fqcn = rel[:-5].replace("/", ".")
+        simple = jf.stem
+        simple_counts[simple] = simple_counts.get(simple, 0) + 1
+        parsed_files.append((rel, fqcn, simple))
+
+    unaccounted = 0
+    for rel, fqcn, simple in parsed_files:
+        if fqcn in inv_fqcn:
+            continue
+        if simple in inv_simple:
+            if simple_counts[simple] > 1:
+                msg = (
+                    f"Ambiguous unqualified class_name '{simple}' in java_class_inventory matches "
+                    f"multiple packages (including '{fqcn}'); use canonical FQCN '{fqcn}'."
+                )
+                if strict:
+                    res.errors.append(msg)
+                else:
+                    res.warnings.append(msg)
+            continue
+        unaccounted += 1
+        res.errors.append(
+            f"Unaccounted decompiled Java class '{fqcn}' ({rel}): MUST appear in "
+            "java_class_inventory with valid status/target/notes (zero silently skipped classes!)."
+        )
+
+    res.stats["unaccounted_java_classes"] = unaccounted
+    return res
+
+
+def check_6_binary_assets(
+    manifest: dict[str, Any], project_dir: Path, strict: bool
+) -> CheckResult:
+    res = CheckResult(
+        check_id="check_6_binary_assets",
+        title="Binary Asset Accounting",
+        rules=["R1", "R3"],
+    )
+    inv = manifest.get("binary_assets_inventory")
+    if not isinstance(inv, list) or len(inv) == 0:
+        res.errors.append(
+            "binary_assets_inventory must be a non-empty array accounting for extracted game assets."
+        )
+        return res
+
+    seen_paths: set[str] = set()
+    active_paths: list[str] = []
+
+    for idx, entry in enumerate(inv):
+        if not isinstance(entry, dict):
+            res.errors.append(f"binary_assets_inventory[{idx}] must be an object.")
+            continue
+        rp = entry.get("raw_path")
+        if not is_non_empty_str(rp):
+            res.errors.append(f"binary_assets_inventory[{idx}].raw_path must be a non-empty string.")
+        else:
+            norm = normalize_rel_path(rp)
+            if norm in seen_paths:
+                res.errors.append(f"Duplicate binary_assets_inventory raw_path: {rp!r}.")
+            else:
+                seen_paths.add(norm)
+            if entry.get("status") != "stripped_unused":
+                active_paths.append(norm)
+
+        kind = entry.get("kind")
+        if kind not in VALID_ASSET_KINDS:
+            res.errors.append(
+                f"binary_assets_inventory[{idx}].kind must be one of "
+                f"{sorted(VALID_ASSET_KINDS)} (got {kind!r})."
+            )
+
+        status = entry.get("status")
+        if status not in VALID_ASSET_STATUSES:
+            res.errors.append(
+                f"binary_assets_inventory[{idx}].status must be one of "
+                f"{sorted(VALID_ASSET_STATUSES)} (got {status!r})."
+            )
+
+        if not is_non_empty_str(entry.get("consumer")):
+            res.errors.append(f"binary_assets_inventory[{idx}].consumer must be a non-empty string.")
+
+    res.stats["inventory_entries"] = len(inv)
+
+    raw_roots = find_raw_assets_roots(project_dir)
+    if not raw_roots:
+        return res
+
+    # Verify non-stripped inventory entries exist on disk under raw_assets
+    for norm in active_paths:
+        exists = any((root / norm).is_file() for root in raw_roots)
+        if not exists:
+            msg = (
+                f"binary_assets_inventory lists active asset '{norm}' which does not exist "
+                "under raw_assets/ (verify path or mark stripped_unused)."
+            )
+            if strict:
+                res.errors.append(msg)
+            else:
+                res.warnings.append(msg)
+
+    # Scan for unaccounted binary/map/data files on disk
+    unaccounted_files = 0
+    for root in raw_roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            for fname in sorted(filenames):
+                fpath = Path(dirpath) / fname
+                rel = fpath.relative_to(root).as_posix()
+                if rel.startswith("META-INF/"):
+                    continue
+                if fpath.suffix.lower() not in TRACKED_BINARY_EXTS:
+                    continue
+                if rel not in seen_paths:
+                    unaccounted_files += 1
+                    msg = (
+                        f"Unaccounted binary/map/data file in raw assets: '{rel}' "
+                        "(add to binary_assets_inventory with kind/status/consumer)."
+                    )
+                    if strict:
+                        res.errors.append(msg)
+                    else:
+                        res.warnings.append(msg)
+
+    res.stats["unaccounted_binary_files"] = unaccounted_files
+    return res
+
+
+def check_7_anti_shortcut_and_gba_patterns(
+    project_dir: Path, cpp_files: list[PreprocessedCppFile], strict: bool
+) -> CheckResult:
+    res = CheckResult(
+        check_id="check_7_anti_shortcut_and_gba_patterns",
+        title="Anti-Shortcut & Forbidden GBA Runtime Pattern Scan",
+        rules=["R0", "R9"],
+    )
+    src_dir = project_dir / "src"
+    if not src_dir.is_dir():
+        res.errors.append(f"Missing src/ directory in {project_dir}.")
+        return res
+
+    if not cpp_files:
+        res.errors.append(f"No C/C++ source or header files found under {src_dir}.")
+        return res
+
+    shortcut_hits = 0
+    forbidden_hits = 0
+
+    for cf in cpp_files:
+        # 1) Shortcut markers across comments AND code (raw_lines)
+        for idx, raw_line in enumerate(cf.raw_lines):
+            for label, pat in SHORTCUT_MARKER_PATTERNS:
+                if pat.search(raw_line):
+                    shortcut_hits += 1
+                    snippet = raw_line.strip()
+                    if len(snippet) > 90:
+                        snippet = snippet[:87] + "..."
+                    msg = f"Banned shortcut marker [{label}] at {cf.rel_path}:{idx + 1}: {snippet}"
+                    if strict:
+                        res.errors.append(msg)
+                    else:
+                        res.warnings.append(msg)
+
+        # 2) Forbidden GBA runtime patterns in non-HOST_QA_TEST code (comments & string bodies stripped)
+        pp_skip_re = re.compile(
+            r"^\s*#\s*(?:include|pragma|if|ifdef|ifndef|elif|else|endif|error|warning|line|undef)\b"
+        )
+        for idx, code_line in enumerate(cf.code_lines):
+            if cf.host_only_mask[idx]:
+                continue
+            stripped = code_line.strip()
+            if not stripped or pp_skip_re.match(stripped):
+                continue
+            for label, pat in FORBIDDEN_GBA_PATTERNS:
+                if not pat.search(code_line):
+                    continue
+                if label == "free() (heap)" and FREE_METHOD_DECL_RE.search(code_line):
+                    continue
+                forbidden_hits += 1
+                snippet = cf.raw_lines[idx].strip() if idx < len(cf.raw_lines) else stripped
+                if len(snippet) > 90:
+                    snippet = snippet[:87] + "..."
+                res.errors.append(
+                    f"Forbidden GBA runtime pattern [{label}] at {cf.rel_path}:{idx + 1}: {snippet}"
+                )
+
+    res.stats["files_scanned"] = len(cpp_files)
+    res.stats["shortcut_marker_hits"] = shortcut_hits
+    res.stats["forbidden_gba_pattern_hits"] = forbidden_hits
+    return res
+
+
+def check_8_fidelity_report(project_dir: Path, strict: bool) -> CheckResult:
+    res = CheckResult(
+        check_id="check_8_fidelity_report",
+        title="FIDELITY_REPORT.md Sign-Off",
+        rules=["R10"],
+    )
+    report_path = project_dir / "FIDELITY_REPORT.md"
+    if not report_path.is_file():
+        res.errors.append(
+            f"Missing {report_path} (complete FIDELITY_REPORT.md with verified parity & mGBA checks)."
+        )
+        return res
+
+    try:
+        text = report_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        res.errors.append(f"Failed to read {report_path}: {exc}")
+        return res
+
+    if not text.strip():
+        res.errors.append("FIDELITY_REPORT.md is empty.")
+        return res
+
+    unchecked_re = re.compile(r"^\s*[-*+]\s*\[\s\]\s*(.*)$")
+    checked_re = re.compile(r"^\s*[-*+]\s*\[[xX]\]\s*(.*)$")
+    fence_re = re.compile(r"^\s*(```|~~~)")
+
+    in_fence = False
+    unchecked_items: list[tuple[int, str]] = []
+    checked_count = 0
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if fence_re.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m_un = unchecked_re.match(line)
+        if m_un:
+            unchecked_items.append((lineno, m_un.group(1).strip()))
+        elif checked_re.match(line):
+            checked_count += 1
+
+    res.stats["checked_boxes"] = checked_count
+    res.stats["unchecked_boxes"] = len(unchecked_items)
+
+    if unchecked_items:
+        for lineno, desc in unchecked_items:
+            msg = f"Unchecked checklist item in FIDELITY_REPORT.md:{lineno}: - [ ] {desc}"
+            if strict:
+                res.errors.append(msg)
+            else:
+                res.warnings.append(msg)
+
+    if strict and checked_count == 0:
+        res.errors.append(
+            "FIDELITY_REPORT.md contains zero completed '- [x]' verification checkboxes."
+        )
+
+    return res
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="verify_port_fidelity.py",
+        description=(
+            "Machine-enforced 1:1 fidelity gate for J2ME / 2D mobile -> GBA (Butano) ports. "
+            "Validates PORT_AUDIT_MANIFEST.json, character/state/map/class/asset parity, "
+            "forbidden GBA/shortcut patterns in src/, and FIDELITY_REPORT.md sign-off."
+        ),
+    )
+    parser.add_argument(
+        "--project-dir",
+        default=".",
+        help="Path to the ported GBA project root directory (default: current directory).",
+    )
+    parser.add_argument(
+        "--manifest",
+        default=None,
+        help="Explicit path to PORT_AUDIT_MANIFEST.json (default: <project-dir>/PORT_AUDIT_MANIFEST.json).",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Strict release-gate mode: fail on shortcut markers, unchecked FIDELITY_REPORT boxes, "
+        "unaccounted binary assets, and unverified formula vectors.",
+    )
+    parser.add_argument(
+        "--skip-decompiled-check",
+        action="store_true",
+        help="Skip scanning decompiled_java/src_vineflower or src_cfr for .java class accounting.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output machine-readable JSON report to stdout.",
+    )
+    return parser
+
+
+def print_human_report(
+    project_dir: Path,
+    manifest_path: Path,
+    strict: bool,
+    checks: list[CheckResult],
+    passed: bool,
+) -> None:
+    mode_label = "STRICT" if strict else "STANDARD"
+    print(f"=== GBA 1:1 Port Fidelity Gate ({mode_label}) ===")
+    print(f"Project  : {project_dir}")
+    print(f"Manifest : {manifest_path}")
+    print("")
+
+    total_errors = 0
+    total_warnings = 0
+    for c in checks:
+        total_errors += len(c.errors)
+        total_warnings += len(c.warnings)
+        rules_str = ",".join(c.rules)
+        print(f"[{c.status:<4}] {c.title} ({rules_str})")
+        for err in c.errors:
+            print(f"  [ERROR] {err}")
+        for warn in c.warnings:
+            print(f"  [WARN]  {warn}")
+
+    print("")
+    verdict = "PASSED" if passed else "FAILED"
+    print(
+        f"Fidelity Gate {verdict}: "
+        f"{sum(1 for c in checks if c.status == 'PASS')}/{len(checks)} passed, "
+        f"{total_errors} error(s), {total_warnings} warning(s)."
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    project_dir = Path(args.project_dir).resolve()
+    if not project_dir.is_dir():
+        print(f"[ERROR] --project-dir is not an existing directory: {args.project_dir}", file=sys.stderr)
+        return 2
+
+    manifest_path = (
+        Path(args.manifest).resolve()
+        if args.manifest is not None
+        else (project_dir / "PORT_AUDIT_MANIFEST.json")
+    )
+
+    cpp_files = collect_cpp_files(project_dir)
+
+    checks: list[CheckResult] = []
+    c1, manifest = check_1_manifest_schema(manifest_path, strict=args.strict)
+    checks.append(c1)
+
+    if manifest is not None:
+        checks.append(check_2_playable_characters(manifest, cpp_files, strict=args.strict))
+        checks.append(check_3_game_states(manifest, cpp_files))
+        checks.append(check_4_maps(manifest, project_dir, strict=args.strict))
+        checks.append(
+            check_5_java_class_accounting(
+                manifest, project_dir, skip_decompiled=args.skip_decompiled_check, strict=args.strict
+            )
+        )
+        checks.append(check_6_binary_assets(manifest, project_dir, strict=args.strict))
+    else:
+        for cid, title, rules in (
+            ("check_2_playable_characters", "Playable Character Roster Parity", ["R2"]),
+            ("check_3_game_states", "Game State Machine Parity", ["R4"]),
+            ("check_4_maps", "Map / Level Parity & Raw Asset Provenance", ["R3"]),
+            ("check_5_java_class_accounting", "100% Java Class Accounting", ["R1"]),
+            ("check_6_binary_assets", "Binary Asset Accounting", ["R1", "R3"]),
+        ):
+            skipped = CheckResult(check_id=cid, title=title, rules=rules)
+            skipped.errors.append("Skipped because PORT_AUDIT_MANIFEST.json could not be loaded.")
+            checks.append(skipped)
+
+    checks.append(check_7_anti_shortcut_and_gba_patterns(project_dir, cpp_files, strict=args.strict))
+    checks.append(check_8_fidelity_report(project_dir, strict=args.strict))
+
+    total_errors = sum(len(c.errors) for c in checks)
+    total_warnings = sum(len(c.warnings) for c in checks)
+    passed = total_errors == 0
+    exit_code = 0 if passed else 1
+
+    if args.json:
+        payload = {
+            "schema_version": "1.0",
+            "project_dir": str(project_dir),
+            "manifest_path": str(manifest_path),
+            "strict": bool(args.strict),
+            "passed": passed,
+            "exit_code": exit_code,
+            "summary": {
+                "checks_total": len(checks),
+                "checks_passed": sum(1 for c in checks if c.status == "PASS"),
+                "checks_warned": sum(1 for c in checks if c.status == "WARN"),
+                "checks_failed": sum(1 for c in checks if c.status == "FAIL"),
+                "total_errors": total_errors,
+                "total_warnings": total_warnings,
+            },
+            "checks": [c.to_dict() for c in checks],
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        print_human_report(project_dir, manifest_path, args.strict, checks, passed)
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

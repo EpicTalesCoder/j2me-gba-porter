@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installer for j2me-gba-porter (Plugin, standalone Skills, or Cloud Personal Skills bundle)
+# Installer for j2me-gba-porter (Plugin, standalone Skills + Rules, Workspace, or Cloud Personal Skills bundle)
 # Usage:
 #   ./install.sh [--plugin | --skills | --workspace <dir> | --cloud-bundle <dir>] [--dry-run]
 
@@ -124,13 +124,52 @@ install_dir() {
     echo "[OK] Installed: $dst"
 }
 
+install_file() {
+    local src="$1"
+    local dst="$2"
+    if [ ! -f "$src" ]; then
+        echo "Error: source file not found: $src" >&2
+        exit 1
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] Copy $src -> $dst"
+        return 0
+    fi
+    if [ -d "$dst" ]; then
+        echo "Error: install target is a directory: $dst" >&2
+        exit 1
+    fi
+    local src_abs dst_abs
+    src_abs="$(resolve_abs_path "$src")"
+    dst_abs="$(resolve_abs_path "$dst")"
+    if [ "$src_abs" = "$dst_abs" ] || [ "$src" -ef "$dst" ]; then
+        echo "[SKIP] Source is already the install target: $dst_abs"
+        return 0
+    fi
+    mkdir -p "$(dirname "$dst")"
+    rm -f "$dst"
+    cp "$src" "$dst"
+    chmod 0644 "$dst"
+    echo "[OK] Installed: $dst"
+}
+
 SKILLS=(
     "jar-to-gba-port"
     "gba-port-qa-debug"
     "mobile-2d-to-gba-demake"
 )
 
+RULES=(
+    "strict-1to1-fidelity.md"
+)
+
 if [ "$MODE" = "plugin" ]; then
+    for rule in "${RULES[@]}"; do
+        if [ ! -f "$SCRIPT_DIR/rules/$rule" ]; then
+            echo "Error: required bundled rule not found: $SCRIPT_DIR/rules/$rule" >&2
+            exit 1
+        fi
+    done
     PLUGIN_DST="${HOME}/.gemini/config/plugins/j2me-gba-porter"
     install_dir "$SCRIPT_DIR" "$PLUGIN_DST"
     if [ "$DRY_RUN" -eq 0 ] && [ "$(cd "$SCRIPT_DIR" && pwd -P)" != "$(resolve_abs_path "$PLUGIN_DST")" ]; then
@@ -140,14 +179,38 @@ elif [ "$MODE" = "skills" ]; then
     for skill in "${SKILLS[@]}"; do
         install_dir "$SCRIPT_DIR/skills/$skill" "${HOME}/.gemini/config/skills/$skill"
     done
+    for rule in "${RULES[@]}"; do
+        install_file "$SCRIPT_DIR/rules/$rule" "${HOME}/.gemini/config/rules/$rule"
+    done
 elif [ "$MODE" = "workspace" ]; then
     for skill in "${SKILLS[@]}"; do
         install_dir "$SCRIPT_DIR/skills/$skill" "$WORKSPACE_DIR/.agents/skills/$skill"
     done
+    for rule in "${RULES[@]}"; do
+        install_file "$SCRIPT_DIR/rules/$rule" "$WORKSPACE_DIR/.agents/rules/$rule"
+    done
 elif [ "$MODE" = "cloud-bundle" ]; then
     for skill in "${SKILLS[@]}"; do
         dst_skill="$CLOUD_BUNDLE_DIR/$skill"
+        if [ "$DRY_RUN" -eq 0 ] && [ "$(cd "$SCRIPT_DIR/skills/$skill" && pwd -P)" = "$(resolve_abs_path "$dst_skill")" ]; then
+            echo "Error: --cloud-bundle target cannot be the source skills directory: $dst_skill" >&2
+            exit 1
+        fi
         install_dir "$SCRIPT_DIR/skills/$skill" "$dst_skill"
+        if [ "$skill" = "jar-to-gba-port" ]; then
+            check_root="$SCRIPT_DIR/skills/$skill"
+            [ "$DRY_RUN" -eq 0 ] && check_root="$dst_skill"
+            for req_file in \
+                "references/strict-1to1-fidelity-rules.md" \
+                "references/port-audit-manifest-schema.md" \
+                "scripts/verify_port_fidelity.py" \
+                "resources/qa/test_parity_template.cpp"; do
+                if [ ! -f "$check_root/$req_file" ]; then
+                    echo "Error: cloud bundle missing required fidelity file: $check_root/$req_file" >&2
+                    exit 1
+                fi
+            done
+        fi
         if [ "$DRY_RUN" -eq 0 ]; then
             # Omit bundled decompiler JARs (> 2 MiB limit for Cloud Personal Skills);
             # decompile_jar.sh auto-downloads & SHA-256 verifies them on first run.
@@ -218,4 +281,4 @@ else
     echo "  [MISSING] BUTANO (trỏ tới thư mục gốc repo Butano đã clone, vd: export BUTANO=\$HOME/butano)"
 fi
 
-echo "Done! Start a new chat turn for your agent to load the installed plugin/skills."
+echo "Done! Start a new chat turn for your agent to load the installed plugin/skills/rules."
