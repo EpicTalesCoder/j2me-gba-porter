@@ -159,9 +159,12 @@ class VerifyPortFidelityTests(unittest.TestCase):
     def test_digit_separator_and_char_literal_stripping(self) -> None:
         code = (
             "int x = 1'000; int h = 0xFF'AA; int b = 0b1010'0101; "
+            "auto f1 = 0x1p1'0; auto f2 = 0x1.0p+1'0; "
             "char c = u8'a'; switch(c){case'a': float y = 1.0f; break; case'0': void* p = malloc(4); break;}\n"
         )
         stripped = vpf.strip_cpp_comments_and_literals(code)[0]
+        self.assertIn("0x1p1'0", stripped)
+        self.assertIn("0x1.0p+1'0", stripped)
         self.assertIn("float y", stripped)
         self.assertIn("malloc(4)", stripped)
         self.assertNotIn("'a'", stripped)
@@ -346,6 +349,7 @@ void step(GameState s, int sub) {
                 "if (int x = 1; x > 0)\n                return;\n            drawMenu();",
                 "if constexpr (true)\n                return;\n            drawMenu();",
                 "if constexpr (true) return;\n            drawMenu();",
+                "if (!ok)\n#ifdef DEBUG\n                return;\n#endif\n            drawMenu();",
             ):
                 src_attr = src.replace("if (!ok) return;\n            drawMenu();", attr_guard)
                 (root / "src" / "game.cpp").write_text(src_attr, encoding="utf-8")
@@ -389,6 +393,7 @@ void step(GameState s, int sub) {
                 "struct Data* const* keyframe();\n"
                 "ns::Type<A, B>* const& keyframe();\n"
                 "[[nodiscard]] const char* keyframe();\n"
+                "const char* [[gnu::unused]] keyframe();\n"
                 "template<typename T> T* keyframe();\n"
                 "bn::span<const uint8_t>::iterator* keyframe();\n"
                 "const Outer<int>::Inner* keyframe();\n"
@@ -408,10 +413,11 @@ void step(GameState s, int sub) {
             self.assertIn("keyframe", joined)
             self.assertNotIn("None()", joined)
 
-            # Wrapped multiplication continuation lines (including after bare return) MUST count as calls.
+            # Wrapped multiplication and comparison continuation lines MUST count as calls.
             for snippet in (
                 "int f(int base, int stride) { return base +\n    stride * keyframe(); }\nvoid c() { loadMap(0); }\n",
                 "int f(int stride) { return\n    stride * keyframe(); }\nvoid c() { loadMap(0); }\n",
+                "bool f(int a, int b, int c) { bool ok =\n    a < b && c > keyframe(); return ok; }\nvoid d() { loadMap(0); }\n",
             ):
                 (root / "src" / "game.cpp").write_text(snippet, encoding="utf-8")
                 c10_wrap = vpf.check_10_runtime_asset_consumption(m, root, vpf.collect_cpp_files(root), strict=True)

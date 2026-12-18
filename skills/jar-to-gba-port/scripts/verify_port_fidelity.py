@@ -217,12 +217,15 @@ def strip_cpp_comments_and_literals(source: str) -> list[str]:
                     while j > 0 and source[j - 1] in (hex_digits + "'"):
                         j -= 1
                     if j < i:
-                        if j >= 2 and source[j - 2 : j] in ("0x", "0X", "0b", "0B"):
+                        if j >= 2 and source[j - 2 : j] in ("0x", "0X"):
                             prev_tok = source[j - 3] if j >= 3 else ""
                             is_num_sep = not (prev_tok.isalnum() or prev_tok == "_")
                         else:
                             prev_tok = source[j - 1] if j > 0 else ""
-                            is_num_sep = source[j].isdigit() and not (prev_tok.isalnum() or prev_tok == "_")
+                            is_num_sep = source[j].isdigit() and (
+                                not (prev_tok.isalnum() or prev_tok == "_")
+                                or re.search(r"(?<![A-Za-z0-9_])0[xX][0-9a-fA-F'.]*[pP][+-]?$", source[:j]) is not None
+                            )
                 if is_num_sep:
                     out.append("'")
                     i += 1
@@ -1421,15 +1424,15 @@ def _is_call_site(line: str, match_start: int, prev_expr_cont: bool = False) -> 
     target = QUALIFIED_PREFIX_RE.sub("", prefix).strip() if prefix.endswith("::") else prefix
     if not target:
         return True
-    if not prev_expr_cont and PTR_DECL_PREFIX_RE.match(target):
-        return False
     target = TRAILING_ATTR_RE.sub("", target).strip()
     if not target:
         return True
+    if not prev_expr_cont and PTR_DECL_PREFIX_RE.match(target):
+        return False
     if CALL_PREFIX_TOKEN_RE.search(target) is not None:
         return True
     if target.endswith(">"):
-        return not _is_template_return_prefix(target)
+        return prev_expr_cont or not _is_template_return_prefix(target)
     return False
 
 
@@ -1537,7 +1540,7 @@ def check_9_ui_screen_separation(
                     case_body_depth = 0
                     pending_unbraced_cond = False
                     if_paren_depth = 0
-                elif stripped_line:
+                elif stripped_line and not stripped_line.startswith("#"):
                     cond_line = TRAILING_ATTR_RE.sub("", stripped_line).strip()
                     if was_in_if_cond:
                         if_paren_depth += stripped_line.count("(") - stripped_line.count(")")

@@ -126,6 +126,11 @@ resolve_decompiler_jar() {
         return 1
     fi
 
+    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+        echo "[ERROR] Neither sha256sum nor shasum found to verify $name; aborting download (set J2ME_GBA_DECOMPILERS_DIR)." >&2
+        return 1
+    fi
+
     mkdir -p -- "$CACHE_DIR"
     local tmp_file
     tmp_file="$(mktemp "${CACHE_DIR}/${name}.tmp.XXXXXX")"
