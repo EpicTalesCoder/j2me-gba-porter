@@ -715,9 +715,10 @@ locate_outputs() {
 check_rom_hygiene() {
     local elf_file="$1"
     local gba_file="$2"
-    local elf_q soft_float=""
+    local elf_q nm_raw="" nm_out=""
     elf_q="$(printf '%q' "$elf_file")"
-    if nm_out="$(tc_run "if ! command -v arm-none-eabi-nm >/dev/null 2>&1; then exit 127; fi; arm-none-eabi-nm $elf_q 2>/dev/null | grep -E '__aeabi_(f|d)(add|sub|mul|div)' || [ \$? -eq 1 ]")"; then
+    if nm_raw="$(tc_run "if ! command -v arm-none-eabi-nm >/dev/null 2>&1; then exit 127; fi; arm-none-eabi-nm $elf_q")"; then
+        nm_out="$(printf '%s\n' "$nm_raw" | grep -E '__aeabi_(f|d)(add|sub|mul|div|cmp|2)|__aeabi_u?[il]2[fd]' || [ $? -eq 1 ])"
         if [ -n "$nm_out" ]; then
             echo "[FAIL] Soft-float helper symbols found in $elf_file (replace float/double with bn::fixed/FixedQ12):" >&2
             printf '%s\n' "$nm_out" >&2

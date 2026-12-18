@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import struct
 import subprocess
@@ -22,7 +21,6 @@ RESOURCES_DIR = REPO_ROOT / "skills" / "jar-to-gba-port" / "resources"
 sys.path.insert(0, str(SCRIPTS_DIR))
 sys.path.insert(0, str(RESOURCES_DIR))
 
-import gen_vn_font_gba as vn_font  # noqa: E402
 import prepare_gba_assets as prep  # noqa: E402
 import verify_port_fidelity as vpf  # noqa: E402
 
@@ -255,6 +253,29 @@ void step(GameState s, bool ok) {
             c11_skip = vpf.check_11_screenshot_coverage(m, root, strict=True)
             self.assertEqual(c11_skip.errors, [])
 
+            # Multi-line braced early return inside a case must not drop subsequent draw/render calls.
+            src_braced = src.replace(
+                "if (!ok) return;\n            drawMenu();",
+                "if (!ok) {\n                return;\n            }\n            drawMenu();",
+            )
+            (root / "src" / "game.cpp").write_text(src_braced, encoding="utf-8")
+            m["game_states"]["entries"][2]["is_ui"] = True
+            del m["game_states"]["entries"][0]["ui_group"]
+            del m["game_states"]["entries"][2]["ui_group"]
+            c9_braced = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(c9_braced.errors, [])
+
+            # Explicit screenshot override must reject empty PNGs, non-PNG files, and traversal paths.
+            shot_dir = root / "qa" / "screenshots"
+            (shot_dir / "empty.png").write_bytes(b"")
+            (shot_dir / "notes.txt").write_bytes(b"x" * 200)
+            outside = root / "qa" / "outside.png"
+            outside.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 160)
+            for bad_name in ("empty.png", "notes.txt", "../outside.png"):
+                m["game_states"]["entries"][2]["screenshot"] = bad_name
+                c11_bad = vpf.check_11_screenshot_coverage(m, root, strict=True)
+                self.assertEqual(c11_bad.stats["missing_ui_screenshots"], ["LevelCleared"], bad_name)
+
     def test_check_10_offline_embed_and_call_sites(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -268,8 +289,9 @@ void step(GameState s, bool ok) {
             src = (
                 "bool loadMap(int id);\n"
                 "bool Loader::loadMap(int id) { return id == 0; }\n"
-                "void caller() { if (!Loader::loadMap(0)) { return; } }\n"
-                "const char* keyframe();\n"
+                "void caller(bool ok) { if (ok) loadMap(0); }\n"
+                "unsigned char* keyframe();\n"
+                "const std::pair<int, int>* Loader::keyframe();\n"
             )
             _write_project(root, m, {"game.cpp": src}, data_files={"bg.bin": b"\x00", "p.bin": b"\x00"})
             cpp = vpf.collect_cpp_files(root)
@@ -322,6 +344,13 @@ class AssetAndFontToolTests(unittest.TestCase):
                 got = prep.convert_audio_file(src, dst, 16000, midi_to_wav=False)
                 self.assertEqual(got, "converted-ffmpeg")
                 mocked.assert_called_once()
+
+            if shutil.which("ffmpeg"):
+                in_place = t / "inplace.wav"
+                _write_wav_with_list_chunk(in_place, 16000)
+                status_ip = prep.convert_with_external(in_place, in_place, 16000)
+                self.assertEqual(status_ip, "converted-ffmpeg")
+                self.assertNotIn(b"LIST", in_place.read_bytes())
 
     def test_gen_vn_font_extra_chars_and_both_compile_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -391,6 +420,40 @@ class AssetAndFontToolTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 1)
             self.assertIn("Neither sha256sum nor shasum", res.stderr)
+
+    def test_check_rom_hygiene_nm_failure_and_conversion_symbols(self) -> None:
+        script = (SCRIPTS_DIR / "build_and_verify_gba.sh").read_text(encoding="utf-8")
+        start = script.index("check_rom_hygiene() {")
+        end = script.index("\nif [ \"$MODE\" = \"check_only\" ]", start)
+        func_src = script[start:end]
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            elf = t / "game.elf"
+            elf.write_bytes(b"ELF")
+            # 1) nm exits non-zero -> must warn, NOT print PASSED.
+            harness_fail = (
+                "set -euo pipefail\n"
+                "tc_run() { bash -c \"$1\"; }\n"
+                + func_src
+                + f'\ncheck_rom_hygiene "{elf}" ""\n'
+            )
+            fake_bin = t / "bin"
+            fake_bin.mkdir()
+            nm_fail = fake_bin / "arm-none-eabi-nm"
+            nm_fail.write_text("#!/usr/bin/env bash\necho 'bad elf' >&2\nexit 1\n", encoding="utf-8")
+            nm_fail.chmod(0o755)
+            env = {**dict(PATH=f"{fake_bin}:/usr/bin:/bin")}
+            r1 = subprocess.run(["bash", "-c", harness_fail], env=env, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0)
+            self.assertIn("unavailable or failed", r1.stderr)
+            self.assertNotIn("PASSED", r1.stdout)
+
+            # 2) __aeabi_i2f emitted by nm -> must FAIL with exit 1.
+            nm_fail.write_text("#!/usr/bin/env bash\necho '08001234 T __aeabi_i2f'\n", encoding="utf-8")
+            nm_fail.chmod(0o755)
+            r2 = subprocess.run(["bash", "-c", harness_fail], env=env, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 1)
+            self.assertIn("__aeabi_i2f", r2.stderr)
 
 
 if __name__ == "__main__":

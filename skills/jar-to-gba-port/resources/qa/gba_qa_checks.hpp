@@ -584,6 +584,11 @@ inline void verifyInputAndQuickWheel(QaRunner& qa) {
     GbaInput::update(pressA);
     GBA_QA_CHECK(qa, GbaInput::justPressedButton(GbaButton::A));
     GBA_QA_CHECK(qa, GbaInput::isJ2meKeyHeld(gba_engine::J2ME_KEY_FIRE));
+    // Re-init with a button held must clear stale host g_lastRaw/g_currBtn
+    GbaInput::init();
+    GbaInput::poll();
+    GBA_QA_CHECK(qa, !GbaInput::isButtonHeld(GbaButton::A));
+    GBA_QA_CHECK(qa, !GbaInput::isJ2meKeyHeld(gba_engine::J2ME_KEY_FIRE));
     GbaInput::update(RawGbaButtons{});
 }
 

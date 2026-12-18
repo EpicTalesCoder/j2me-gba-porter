@@ -692,16 +692,25 @@ def convert_wav_python(src: Path, dst: Path, sample_rate: int) -> str:
 def convert_with_external(src: Path, dst: Path, sample_rate: int) -> Optional[str]:
     ffmpeg = shutil.which("ffmpeg")
     sox = shutil.which("sox")
-    if ffmpeg:
-        cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(src), "-ac", "1", "-ar", str(sample_rate),
-               "-acodec", "pcm_u8", "-fflags", "+bitexact", "-map_metadata", "-1", str(dst)]
+    if not ffmpeg and not sox:
+        return None
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.stem}.", suffix=".wav", dir=str(dst.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        if ffmpeg:
+            cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(src), "-ac", "1", "-ar", str(sample_rate),
+                   "-acodec", "pcm_u8", "-fflags", "+bitexact", "-map_metadata", "-1", str(tmp_path)]
+            subprocess.run(cmd, check=True)
+            os.replace(tmp_path, dst)
+            return "converted-ffmpeg"
+        cmd = [sox, str(src), "-c", "1", "-r", str(sample_rate), "-b", "8", "-e", "unsigned-integer", str(tmp_path)]
         subprocess.run(cmd, check=True)
-        return "converted-ffmpeg"
-    if sox:
-        cmd = [sox, str(src), "-c", "1", "-r", str(sample_rate), "-b", "8", "-e", "unsigned-integer", str(dst)]
-        subprocess.run(cmd, check=True)
+        os.replace(tmp_path, dst)
         return "converted-sox"
-    return None
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def render_midi(src: Path, dst_wav: Path, sample_rate: int) -> bool:

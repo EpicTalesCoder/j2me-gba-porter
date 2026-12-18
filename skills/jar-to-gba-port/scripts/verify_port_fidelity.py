@@ -1341,7 +1341,7 @@ NON_UI_STATE_RE = re.compile(
 )
 DRAW_CALL_RE = re.compile(r"\b((?:draw|render)[A-Z][A-Za-z0-9_]*)\s*\(")
 CASE_LABEL_RE = re.compile(r"\bcase\s+([A-Za-z_][A-Za-z0-9_:]*)\s*:(?!:)")
-CALL_PREFIX_TOKEN_RE = re.compile(r"(?:[(!=,&|?:+\-*/.~;{}]|->|\b(?:return|else))$")
+CALL_PREFIX_TOKEN_RE = re.compile(r"(?:[(!=,&|?:+\-*/.~;{})]|->|\b(?:return|else))$")
 QUALIFIED_PREFIX_RE = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)+$")
 
 
@@ -1360,8 +1360,11 @@ def _is_ui_state(entry: dict[str, Any]) -> bool:
 
 
 PTR_DECL_PREFIX_RE = re.compile(
-    r"^(?:(?:static|inline|extern|virtual|constexpr|consteval|friend|const|volatile)\s+)*"
-    r"[A-Za-z_][A-Za-z0-9_:<>]*\s*(?:const\s*)?[*&]+(?:\s*const)?$"
+    r"^(?!\s*(?:return|else|case|co_return|throw|delete|new)\b)"
+    r"(?:(?:static|inline|extern|virtual|constexpr|consteval|friend|const|volatile|"
+    r"unsigned|signed|short|long|struct|class|enum|typename)\s+)*"
+    r"[A-Za-z_][A-Za-z0-9_:]*\s*(?:<[^;=()]*>)?(?:\s+(?:const|volatile|unsigned|signed|short|long|int|char))*"
+    r"\s*(?:const\s*)?[*&]+(?:\s*const)?$"
 )
 
 
@@ -1420,32 +1423,47 @@ def check_9_ui_screen_separation(
     state_draw_calls: dict[str, set[str]] = {}
 
     for cf in cpp_files:
-        # Walk lines tracking fallthrough `case <enum>:` labels until an unconditional `break;` / `return;`.
+        # Walk lines tracking fallthrough `case <enum>:` labels and brace depth inside the active case.
         active_cases: list[str] = []
         saw_stmt = False
+        case_brace_depth = 0
+        case_body_depth = 0
         for idx, line in enumerate(cf.code_lines):
             if cf.host_only_mask[idx]:
                 continue
-            cases = CASE_LABEL_RE.findall(line)
-            if cases:
+            case_matches = list(CASE_LABEL_RE.finditer(line))
+            if case_matches:
                 if saw_stmt:
                     active_cases = []
                     saw_stmt = False
-                for raw_c in cases:
-                    norm_c = re.sub(r"\s+", "", raw_c)
+                for m in case_matches:
+                    norm_c = re.sub(r"\s+", "", m.group(1))
                     if norm_c in enum_to_name:
                         active_cases.append(enum_to_name[norm_c])
+                after_case = line[case_matches[-1].end() :]
+                case_body_depth = 1 if after_case.lstrip().startswith("{") else 0
+                case_brace_depth = after_case.count("{") - after_case.count("}")
+            elif active_cases:
+                case_brace_depth += line.count("{") - line.count("}")
             if active_cases:
                 calls = DRAW_CALL_RE.findall(line)
                 if calls:
                     for st in active_cases:
                         state_draw_calls.setdefault(st, set()).update(calls)
                     saw_stmt = True
-                elif not cases and line.strip() and not line.strip().startswith(("}", "{")):
+                elif not case_matches and line.strip() and not line.strip().startswith(("}", "{")):
                     saw_stmt = True
-                if re.search(r"\b(?:break|return)\b[^;]*;", line) and not re.search(r"\bif\s*\(|\belse\b", line):
+                exited_case = case_brace_depth < case_body_depth
+                top_level_exit = (
+                    case_brace_depth == case_body_depth
+                    and re.search(r"\b(?:break|return)\b[^;]*;", line)
+                    and not re.search(r"\bif\s*\(|\belse\b", line)
+                )
+                if exited_case or top_level_exit:
                     active_cases = []
                     saw_stmt = False
+                    case_brace_depth = 0
+                    case_body_depth = 0
 
     fn_to_states: dict[str, list[str]] = {}
     missing_dispatch: list[str] = []
@@ -1605,7 +1623,14 @@ def check_11_screenshot_coverage(
             continue
         override = str(e.get("screenshot", "")).strip()
         if override:
-            ok = (shot_dir / override).is_file()
+            shot_root = shot_dir.resolve()
+            cand = (shot_dir / override).resolve()
+            ok = (
+                cand.is_relative_to(shot_root)
+                and cand.is_file()
+                and cand.suffix.lower() == ".png"
+                and cand.stat().st_size > 100
+            )
         else:
             target = _norm_ident(name)
             short_target = _norm_ident(re.sub(r"^(?:Menu|Overlay)_?", "", name, flags=re.IGNORECASE))
