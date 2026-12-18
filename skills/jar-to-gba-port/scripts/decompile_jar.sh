@@ -157,7 +157,7 @@ resolve_decompiler_jar() {
     actual_sha="$(file_sha256 "$tmp_file")"
     if [ -z "$actual_sha" ]; then
         rm -f -- "$tmp_file"
-        echo "[ERROR] Neither sha256sum nor shasum found to verify $name; aborting download (set J2ME_GBA_DECOMPILERS_DIR)." >&2
+        echo "[ERROR] Failed to compute SHA-256 for $name; aborting download (set J2ME_GBA_DECOMPILERS_DIR)." >&2
         return 1
     fi
     if [ "$actual_sha" != "$expected_sha" ]; then

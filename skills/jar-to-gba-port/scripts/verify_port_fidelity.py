@@ -222,9 +222,17 @@ def strip_cpp_comments_and_literals(source: str) -> list[str]:
                             is_num_sep = not (prev_tok.isalnum() or prev_tok == "_")
                         else:
                             prev_tok = source[j - 1] if j > 0 else ""
-                            is_num_sep = source[j].isdigit() and (
-                                not (prev_tok.isalnum() or prev_tok == "_")
-                                or re.search(r"(?<![A-Za-z0-9_])0[xX][0-9a-fA-F'.]*[pP][+-]?$", source[:j]) is not None
+                            is_hex_frac = (
+                                j >= 1
+                                and source[j - 1] == "."
+                                and re.search(r"(?<![A-Za-z0-9_])0[xX][0-9a-fA-F']*$", source[: j - 1]) is not None
+                            )
+                            is_num_sep = is_hex_frac or (
+                                source[j].isdigit()
+                                and (
+                                    not (prev_tok.isalnum() or prev_tok == "_")
+                                    or re.search(r"(?<![A-Za-z0-9_])0[xX][0-9a-fA-F'.]*[pP][+-]?$", source[:j]) is not None
+                                )
                             )
                 if is_num_sep:
                     out.append("'")
@@ -1482,6 +1490,7 @@ def check_9_ui_screen_separation(
         case_body_depth = 0
         pending_unbraced_cond = False
         if_paren_depth = 0
+        cond_stack: list[bool] = []
         for idx, line in enumerate(cf.code_lines):
             if cf.host_only_mask[idx]:
                 continue
@@ -1495,6 +1504,7 @@ def check_9_ui_screen_separation(
                     case_body_depth = 0
                     pending_unbraced_cond = False
                     if_paren_depth = 0
+                    cond_stack.clear()
                 for m in case_matches:
                     norm_c = re.sub(r"\s+", "", m.group(1))
                     if norm_c in enum_to_name:
@@ -1509,6 +1519,7 @@ def check_9_ui_screen_separation(
                 case_body_depth = 0
                 pending_unbraced_cond = False
                 if_paren_depth = 0
+                cond_stack.clear()
             elif active_cases:
                 case_brace_depth += line.count("{") - line.count("}")
             if active_cases:
@@ -1540,7 +1551,18 @@ def check_9_ui_screen_separation(
                     case_body_depth = 0
                     pending_unbraced_cond = False
                     if_paren_depth = 0
-                elif stripped_line and not stripped_line.startswith("#"):
+                    cond_stack.clear()
+                elif stripped_line.startswith("#"):
+                    m_pp = re.match(r"^#\s*(if|ifdef|ifndef|else|elif|endif)\b", stripped_line)
+                    if m_pp:
+                        dir_kw = m_pp.group(1)
+                        if dir_kw in ("if", "ifdef", "ifndef"):
+                            cond_stack.append(pending_unbraced_cond)
+                        elif dir_kw in ("else", "elif") and cond_stack:
+                            pending_unbraced_cond = cond_stack[-1]
+                        elif dir_kw == "endif" and cond_stack:
+                            cond_stack.pop()
+                elif stripped_line:
                     cond_line = TRAILING_ATTR_RE.sub("", stripped_line).strip()
                     if was_in_if_cond:
                         if_paren_depth += stripped_line.count("(") - stripped_line.count(")")
@@ -1673,7 +1695,7 @@ def check_10_runtime_asset_consumption(
                                 if _is_call_site(line, m.start(), prev_expr_cont=prev_expr_cont):
                                     call_hits += 1
                             stripped = line.strip()
-                            if stripped:
+                            if stripped and not stripped.startswith("#"):
                                 prev_expr_cont = EXPR_CONT_END_RE.search(stripped) is not None
                     if call_hits == 0:
                         dead_runtime += 1

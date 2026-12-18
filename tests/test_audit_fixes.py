@@ -159,12 +159,14 @@ class VerifyPortFidelityTests(unittest.TestCase):
     def test_digit_separator_and_char_literal_stripping(self) -> None:
         code = (
             "int x = 1'000; int h = 0xFF'AA; int b = 0b1010'0101; "
-            "auto f1 = 0x1p1'0; auto f2 = 0x1.0p+1'0; "
+            "auto f1 = 0x1p1'0; auto f2 = 0x1.0p+1'0; auto f3 = 0x1.ab'cdp2; auto f4 = 0x.ab'cdp2; "
             "char c = u8'a'; switch(c){case'a': float y = 1.0f; break; case'0': void* p = malloc(4); break;}\n"
         )
         stripped = vpf.strip_cpp_comments_and_literals(code)[0]
         self.assertIn("0x1p1'0", stripped)
         self.assertIn("0x1.0p+1'0", stripped)
+        self.assertIn("0x1.ab'cdp2", stripped)
+        self.assertIn("0x.ab'cdp2", stripped)
         self.assertIn("float y", stripped)
         self.assertIn("malloc(4)", stripped)
         self.assertNotIn("'a'", stripped)
@@ -350,6 +352,7 @@ void step(GameState s, int sub) {
                 "if constexpr (true)\n                return;\n            drawMenu();",
                 "if constexpr (true) return;\n            drawMenu();",
                 "if (!ok)\n#ifdef DEBUG\n                return;\n#endif\n            drawMenu();",
+                "if (!ok)\n#ifdef DEBUG\n                logAndReturn();\n#else\n                return;\n#endif\n            drawMenu();",
             ):
                 src_attr = src.replace("if (!ok) return;\n            drawMenu();", attr_guard)
                 (root / "src" / "game.cpp").write_text(src_attr, encoding="utf-8")
@@ -417,6 +420,7 @@ void step(GameState s, int sub) {
             for snippet in (
                 "int f(int base, int stride) { return base +\n    stride * keyframe(); }\nvoid c() { loadMap(0); }\n",
                 "int f(int stride) { return\n    stride * keyframe(); }\nvoid c() { loadMap(0); }\n",
+                "int f(int base, int stride) { return base +\n#ifdef EXTRA\n    stride * keyframe();\n#endif\n    0; }\nvoid c() { loadMap(0); }\n",
                 "bool f(int a, int b, int c) { bool ok =\n    a < b && c > keyframe(); return ok; }\nvoid d() { loadMap(0); }\n",
             ):
                 (root / "src" / "game.cpp").write_text(snippet, encoding="utf-8")
