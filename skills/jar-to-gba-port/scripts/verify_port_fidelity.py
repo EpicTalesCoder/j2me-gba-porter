@@ -1364,11 +1364,14 @@ PTR_DECL_PREFIX_RE = re.compile(
     r"(?!\s*(?:return|else|case|co_return|throw|delete|new)\b)"
     r"(?:(?:static|inline|extern|virtual|constexpr|consteval|friend|const|volatile|"
     r"unsigned|signed|short|long|struct|class|enum|typename)\s+)*"
-    r"[A-Za-z_][A-Za-z0-9_:]*\s*(?:<[^;=()]*>)?(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^;=()]*>)?)*"
+    r"(?:::\s*)?[A-Za-z_][A-Za-z0-9_:]*\s*(?:<[^;=()]*(?:\([^;=()]*\)[^;=()]*)*>)?"
+    r"(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^;=()]*(?:\([^;=()]*\)[^;=()]*)*>)?)*"
     r"(?:\s+(?:const|volatile|unsigned|signed|short|long|int|char))*"
     r"(?:\s*[*&]+(?:\s*(?:const|volatile)\b)*)+$"
 )
+TRAILING_ATTR_RE = re.compile(r"(?:\s*\[\[[^\]]*\]\])+$")
 DEFAULT_LABEL_RE = re.compile(r"\bdefault\s*:(?!:)")
+IF_OPEN_RE = re.compile(r"\bif\s*\(")
 UNBRACED_COND_END_RE = re.compile(r"(?:\bif\s*\([^;{}]*\)|\belse)\s*$")
 
 
@@ -1376,16 +1379,15 @@ def _is_call_site(line: str, match_start: int) -> bool:
     prefix = line[:match_start].strip()
     if not prefix:
         return True
-    if prefix.endswith("::"):
-        before_qual = QUALIFIED_PREFIX_RE.sub("", prefix).strip()
-        if not before_qual:
-            return True
-        if PTR_DECL_PREFIX_RE.match(before_qual):
-            return False
-        return CALL_PREFIX_TOKEN_RE.search(before_qual) is not None
-    if PTR_DECL_PREFIX_RE.match(prefix):
+    target = QUALIFIED_PREFIX_RE.sub("", prefix).strip() if prefix.endswith("::") else prefix
+    if not target:
+        return True
+    if PTR_DECL_PREFIX_RE.match(target):
         return False
-    return CALL_PREFIX_TOKEN_RE.search(prefix) is not None
+    target = TRAILING_ATTR_RE.sub("", target).strip()
+    if not target:
+        return True
+    return CALL_PREFIX_TOKEN_RE.search(target) is not None
 
 
 def check_9_ui_screen_separation(
@@ -1433,6 +1435,7 @@ def check_9_ui_screen_separation(
         case_brace_depth = 0
         case_body_depth = 0
         pending_unbraced_cond = False
+        if_paren_depth = 0
         for idx, line in enumerate(cf.code_lines):
             if cf.host_only_mask[idx]:
                 continue
@@ -1445,6 +1448,7 @@ def check_9_ui_screen_separation(
                     case_brace_depth = 0
                     case_body_depth = 0
                     pending_unbraced_cond = False
+                    if_paren_depth = 0
                 for m in case_matches:
                     norm_c = re.sub(r"\s+", "", m.group(1))
                     if norm_c in enum_to_name:
@@ -1458,6 +1462,7 @@ def check_9_ui_screen_separation(
                 case_brace_depth = 0
                 case_body_depth = 0
                 pending_unbraced_cond = False
+                if_paren_depth = 0
             elif active_cases:
                 case_brace_depth += line.count("{") - line.count("}")
             if active_cases:
@@ -1469,7 +1474,8 @@ def check_9_ui_screen_separation(
                     saw_stmt = True
                 elif not case_matches and stripped_line and not stripped_line.startswith(("}", "{")):
                     saw_stmt = True
-                is_cond_guarded = pending_unbraced_cond or bool(re.search(r"\bif\s*\(|\belse\b", line))
+                was_in_if_cond = if_paren_depth > 0
+                is_cond_guarded = was_in_if_cond or pending_unbraced_cond or bool(re.search(r"\bif\s*\(|\belse\b", line))
                 exited_case = case_brace_depth < case_body_depth
                 top_level_exit = (
                     case_brace_depth == case_body_depth
@@ -1482,8 +1488,25 @@ def check_9_ui_screen_separation(
                     case_brace_depth = 0
                     case_body_depth = 0
                     pending_unbraced_cond = False
+                    if_paren_depth = 0
                 elif stripped_line:
-                    pending_unbraced_cond = UNBRACED_COND_END_RE.search(stripped_line) is not None
+                    if was_in_if_cond:
+                        if_paren_depth += stripped_line.count("(") - stripped_line.count(")")
+                        if if_paren_depth <= 0:
+                            if_paren_depth = 0
+                            pending_unbraced_cond = stripped_line.endswith(")")
+                    else:
+                        if_matches = list(IF_OPEN_RE.finditer(stripped_line))
+                        if if_matches:
+                            tail = stripped_line[if_matches[-1].start() :]
+                            bal = tail.count("(") - tail.count(")")
+                            if bal > 0:
+                                if_paren_depth = bal
+                                pending_unbraced_cond = False
+                            else:
+                                pending_unbraced_cond = UNBRACED_COND_END_RE.search(stripped_line) is not None
+                        else:
+                            pending_unbraced_cond = UNBRACED_COND_END_RE.search(stripped_line) is not None
 
     fn_to_states: dict[str, list[str]] = {}
     missing_dispatch: list[str] = []
@@ -1536,11 +1559,11 @@ def check_10_runtime_asset_consumption(
     if not isinstance(inv, list):
         return res
 
-    non_host_corpus = "\n".join(
-        line
+    include_corpus = "\n".join(
+        cf.raw_lines[idx]
         for cf in cpp_files
         for idx, line in enumerate(cf.code_lines)
-        if not cf.host_only_mask[idx]
+        if not cf.host_only_mask[idx] and re.match(r"^\s*#\s*include\b", line)
     )
     data_dir = project_dir / "data"
     dead_offline = 0
@@ -1562,7 +1585,11 @@ def check_10_runtime_asset_consumption(
                 candidates.append(stem)
             matched_bin = next((c for c in candidates if (data_dir / f"{c}.bin").is_file()), None)
             matched_inc = next(
-                (c for c in candidates if re.search(rf'#\s*include\s*"{re.escape(c)}_bin\.h"', non_host_corpus)),
+                (
+                    c
+                    for c in candidates
+                    if re.search(rf'^\s*#\s*include\s*"{re.escape(c)}_bin\.h"', include_corpus, re.MULTILINE)
+                ),
                 None,
             )
             if matched_bin or matched_inc:

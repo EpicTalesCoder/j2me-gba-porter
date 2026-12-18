@@ -325,6 +325,15 @@ void step(GameState s, int sub) {
             c9_unbraced = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
             self.assertEqual(c9_unbraced.errors, [], c9_unbraced.errors)
 
+            # Multi-line wrapped unbraced if (...) condition followed by return; must keep case alive.
+            src_wrapped = src.replace(
+                "if (!ok) return;\n            drawMenu();",
+                "if (!ok &&\n                ready)\n                return;\n            drawMenu();",
+            )
+            (root / "src" / "game.cpp").write_text(src_wrapped, encoding="utf-8")
+            c9_wrapped = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(c9_wrapped.errors, [], c9_wrapped.errors)
+
             # Explicit screenshot override must reject empty PNGs, non-PNG files, and traversal paths.
             shot_dir = root / "qa" / "screenshots"
             (shot_dir / "empty.png").write_bytes(b"")
@@ -359,6 +368,9 @@ void step(GameState s, int sub) {
                 "bn::span<const uint8_t>::iterator* keyframe();\n"
                 "const Outer<int>::Inner* keyframe();\n"
                 "typename Foo<T>::Bar* keyframe();\n"
+                "::ns::Type* keyframe();\n"
+                "::Foo* Loader::keyframe();\n"
+                "std::array<int, sizeof(int)>* keyframe();\n"
                 "const std::pair<int, int>* Loader::keyframe();\n"
             )
             _write_project(root, m, {"game.cpp": src}, data_files={"bg.bin": b"\x00", "p.bin": b"\x00"})
@@ -370,8 +382,24 @@ void step(GameState s, int sub) {
             self.assertNotIn("loadMap", joined)
             self.assertIn("keyframe", joined)
 
-            # [[likely]] return x * keyframe(); IS a real call site.
+            # Active #include "p_bin.h" must fail without data/p.bin; commented-out include must pass.
+            (root / "data" / "p.bin").unlink()
+            (root / "src" / "game.cpp").write_text(
+                '#include "p_bin.h"\n// #include "bg_png_bin.h"\nvoid caller() { loadMap(0); }\n',
+                encoding="utf-8",
+            )
+            c10_inc = vpf.check_10_runtime_asset_consumption(m, root, vpf.collect_cpp_files(root), strict=True)
+            inc_joined = "\n".join(c10_inc.errors)
+            self.assertIn("data/p.bin", inc_joined)
+            self.assertIn("include=True", inc_joined)
+            self.assertNotIn("maps/bg.png", inc_joined)
+
+            # C++20 attribute-annotated call sites must count as real calls; [[nodiscard]] decl must not.
             self.assertTrue(vpf._is_call_site("[[likely]] return x * keyframe();", len("[[likely]] return x * ")))
+            self.assertTrue(vpf._is_call_site("[[likely]] keyframe();", len("[[likely]] ")))
+            self.assertTrue(vpf._is_call_site("if (ok) [[likely]] keyframe();", len("if (ok) [[likely]] ")))
+            self.assertTrue(vpf._is_call_site("if (ok) [[unlikely]] Loader::keyframe();", len("if (ok) [[unlikely]] Loader::")))
+            self.assertFalse(vpf._is_call_site("[[nodiscard]] int keyframe();", len("[[nodiscard]] int ")))
 
             # Declaration-only loadMap with no call site MUST fail.
             (root / "src" / "game.cpp").write_text("bool loadMap(int id);\n", encoding="utf-8")
