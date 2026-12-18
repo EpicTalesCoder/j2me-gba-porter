@@ -157,11 +157,15 @@ def _write_wav_with_list_chunk(path: Path, rate: int = 16000) -> None:
 
 class VerifyPortFidelityTests(unittest.TestCase):
     def test_digit_separator_and_char_literal_stripping(self) -> None:
-        code = "int x = 1'000; char c = u8'a'; float y = 1.0f; void* p = malloc(4);\n"
+        code = (
+            "int x = 1'000; int h = 0xFF'AA; int b = 0b1010'0101; "
+            "char c = u8'a'; switch(c){case'a': float y = 1.0f; break; case'0': void* p = malloc(4); break;}\n"
+        )
         stripped = vpf.strip_cpp_comments_and_literals(code)[0]
         self.assertIn("float y", stripped)
         self.assertIn("malloc(4)", stripped)
         self.assertNotIn("'a'", stripped)
+        self.assertNotIn("'0'", stripped)
 
     def test_check_7_catches_delete_try_catch_typeid_allows_eq_delete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -338,6 +342,7 @@ void step(GameState s, int sub) {
             for attr_guard in (
                 "if (ok) [[likely]]\n                return;\n            drawMenu();",
                 "if (!ok &&\n                ready) [[unlikely]]\n                return;\n            drawMenu();",
+                "if (ok)\n                [[likely]]\n                return;\n            drawMenu();",
             ):
                 src_attr = src.replace("if (!ok) return;\n            drawMenu();", attr_guard)
                 (root / "src" / "game.cpp").write_text(src_attr, encoding="utf-8")
@@ -381,6 +386,7 @@ void step(GameState s, int sub) {
                 "struct Data* const* keyframe();\n"
                 "ns::Type<A, B>* const& keyframe();\n"
                 "[[nodiscard]] const char* keyframe();\n"
+                "template<typename T> T* keyframe();\n"
                 "bn::span<const uint8_t>::iterator* keyframe();\n"
                 "const Outer<int>::Inner* keyframe();\n"
                 "typename Foo<T>::Bar* keyframe();\n"
@@ -399,15 +405,16 @@ void step(GameState s, int sub) {
             self.assertIn("keyframe", joined)
             self.assertNotIn("None()", joined)
 
-            # Wrapped multiplication continuation line MUST count as a real call site.
-            (root / "src" / "game.cpp").write_text(
+            # Wrapped multiplication continuation lines (including after bare return) MUST count as calls.
+            for snippet in (
                 "int f(int base, int stride) { return base +\n    stride * keyframe(); }\nvoid c() { loadMap(0); }\n",
-                encoding="utf-8",
-            )
-            c10_wrap = vpf.check_10_runtime_asset_consumption(m, root, vpf.collect_cpp_files(root), strict=True)
-            wrap_joined = "\n".join(c10_wrap.errors)
-            self.assertNotIn("keyframe", wrap_joined)
-            self.assertNotIn("loadMap", wrap_joined)
+                "int f(int stride) { return\n    stride * keyframe(); }\nvoid c() { loadMap(0); }\n",
+            ):
+                (root / "src" / "game.cpp").write_text(snippet, encoding="utf-8")
+                c10_wrap = vpf.check_10_runtime_asset_consumption(m, root, vpf.collect_cpp_files(root), strict=True)
+                wrap_joined = "\n".join(c10_wrap.errors)
+                self.assertNotIn("keyframe", wrap_joined, snippet)
+                self.assertNotIn("loadMap", wrap_joined, snippet)
 
             # Active #include "p_bin.h" must fail without data/p.bin; commented-out include must pass.
             (root / "data" / "p.bin").unlink()
@@ -421,12 +428,17 @@ void step(GameState s, int sub) {
             self.assertIn("include=True", inc_joined)
             self.assertNotIn("maps/bg.png", inc_joined)
 
-            # Calls after <, [, %, ^, and C++20 attributes count as real calls; declarations do not.
+            # Calls after <, [, %, ^, >, >>, and C++20 attributes count as real calls; declarations do not.
             self.assertTrue(vpf._is_call_site("for (int i = 0; i < keyframe(); ++i) {", len("for (int i = 0; i < ")))
             self.assertTrue(vpf._is_call_site("return data[keyframe()];", len("return data[")))
             self.assertTrue(vpf._is_call_site("return a % keyframe();", len("return a % ")))
             self.assertTrue(vpf._is_call_site("return a ^ keyframe();", len("return a ^ ")))
+            self.assertTrue(vpf._is_call_site("if (x > keyframe())", len("if (x > ")))
+            self.assertTrue(vpf._is_call_site("return a < b && c > keyframe();", len("return a < b && c > ")))
+            self.assertTrue(vpf._is_call_site("return a << 1 > keyframe();", len("return a << 1 > ")))
+            self.assertTrue(vpf._is_call_site("return x >> keyframe();", len("return x >> ")))
             self.assertFalse(vpf._is_call_site("bn::span<const uint8_t> keyframe();", len("bn::span<const uint8_t> ")))
+            self.assertFalse(vpf._is_call_site("std::vector<std::pair<int, int>> keyframe();", len("std::vector<std::pair<int, int>> ")))
             self.assertTrue(vpf._is_call_site("[[likely]] return x * keyframe();", len("[[likely]] return x * ")))
             self.assertTrue(vpf._is_call_site("[[likely]] keyframe();", len("[[likely]] ")))
             self.assertTrue(vpf._is_call_site("if (ok) [[likely]] keyframe();", len("if (ok) [[likely]] ")))
@@ -484,6 +496,16 @@ class AssetAndFontToolTests(unittest.TestCase):
                 self.assertEqual(status_ip, "converted-ffmpeg")
                 self.assertNotIn(b"LIST", in_place.read_bytes())
                 self.assertEqual(in_place.stat().st_mode & 0o777, 0o644)
+
+                empty_wav = t / "empty.wav"
+                with wave.open(str(empty_wav), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(1)
+                    wf.setframerate(16000)
+                    wf.writeframes(b"")
+                with self.assertRaises(ValueError):
+                    prep.convert_with_external(empty_wav, t / "empty_out.wav", 16000)
+                self.assertFalse((t / "empty_out.wav").exists())
 
     def test_gen_vn_font_extra_chars_and_both_compile_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

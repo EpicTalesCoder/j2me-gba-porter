@@ -209,11 +209,21 @@ def strip_cpp_comments_and_literals(source: str) -> list[str]:
                 mode = "STRING"
                 continue
             if ch == "'":
-                # C++14 digit separator (e.g. 1'000, 0xFF'AA), not a char literal (skip u8'x').
-                prev = source[i - 1] if i > 0 else ""
-                is_u8_prefix = i >= 2 and source[i - 2 : i] == "u8"
+                # C++14 digit separator (1'000, 0xFF'AA, 0b1010'0101), not char literal (case'a':, u8'x').
                 hex_digits = "0123456789abcdefABCDEF"
-                if prev in hex_digits and nxt in hex_digits and not is_u8_prefix:
+                is_num_sep = False
+                if nxt in hex_digits:
+                    j = i
+                    while j > 0 and source[j - 1] in (hex_digits + "'"):
+                        j -= 1
+                    if j < i:
+                        if j >= 2 and source[j - 2 : j] in ("0x", "0X", "0b", "0B"):
+                            prev_tok = source[j - 3] if j >= 3 else ""
+                            is_num_sep = not (prev_tok.isalnum() or prev_tok == "_")
+                        else:
+                            prev_tok = source[j - 1] if j > 0 else ""
+                            is_num_sep = source[j].isdigit() and not (prev_tok.isalnum() or prev_tok == "_")
+                if is_num_sep:
                     out.append("'")
                     i += 1
                     continue
@@ -1342,7 +1352,8 @@ NON_UI_STATE_RE = re.compile(
 DRAW_CALL_RE = re.compile(r"\b((?:draw|render)[A-Z][A-Za-z0-9_]*)\s*\(")
 CASE_LABEL_RE = re.compile(r"\bcase\s+([A-Za-z_][A-Za-z0-9_:]*)\s*:(?!:)")
 CALL_PREFIX_TOKEN_RE = re.compile(r"(?:[(!=,&|?:+\-*/.~;{})[%<^]|->|\b(?:return|else))$")
-EXPR_CONT_END_RE = re.compile(r"[=,+(\[<%^&|*\-/?]$")
+GT_EXPR_SPLIT_RE = re.compile(r"(?:\b(?:return|else|case|co_return)\b|&&|\|\||(?<!:):(?!:)|[({;?=!]|\<<)")
+EXPR_CONT_END_RE = re.compile(r"(?:[=,+(\[<%^&|*\-/?]|\b(?:return|else|co_return))$")
 QUALIFIED_PREFIX_RE = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)+$")
 
 
@@ -1362,6 +1373,7 @@ def _is_ui_state(entry: dict[str, Any]) -> bool:
 
 PTR_DECL_PREFIX_RE = re.compile(
     r"^(?:\[\[[^\]]*\]\]\s*)*"
+    r"(?:template\s*<[^;{}]*>\s*)?"
     r"(?!\s*(?:return|else|case|co_return|throw|delete|new)\b)"
     r"(?:(?:static|inline|extern|virtual|constexpr|consteval|friend|const|volatile|"
     r"unsigned|signed|short|long|struct|class|enum|typename)\s+)*"
@@ -1388,7 +1400,12 @@ def _is_call_site(line: str, match_start: int, prev_expr_cont: bool = False) -> 
     target = TRAILING_ATTR_RE.sub("", target).strip()
     if not target:
         return True
-    return CALL_PREFIX_TOKEN_RE.search(target) is not None
+    if CALL_PREFIX_TOKEN_RE.search(target) is not None:
+        return True
+    if target.endswith(">"):
+        seg = GT_EXPR_SPLIT_RE.split(target)[-1]
+        return seg.count("<") < seg.count(">")
+    return False
 
 
 def check_9_ui_screen_separation(
@@ -1497,7 +1514,7 @@ def check_9_ui_screen_separation(
                         if if_paren_depth <= 0:
                             if_paren_depth = 0
                             pending_unbraced_cond = cond_line.endswith(")")
-                    else:
+                    elif cond_line:
                         if_matches = list(IF_OPEN_RE.finditer(stripped_line))
                         if if_matches:
                             tail = stripped_line[if_matches[-1].start() :]

@@ -702,15 +702,17 @@ def convert_with_external(src: Path, dst: Path, sample_rate: int) -> Optional[st
         if ffmpeg:
             cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(src), "-ac", "1", "-ar", str(sample_rate),
                    "-acodec", "pcm_u8", "-fflags", "+bitexact", "-map_metadata", "-1", str(tmp_path)]
-            subprocess.run(cmd, check=True)
-            os.chmod(tmp_path, mode)
-            os.replace(tmp_path, dst)
-            return "converted-ffmpeg"
-        cmd = [sox, str(src), "-c", "1", "-r", str(sample_rate), "-b", "8", "-e", "unsigned-integer", str(tmp_path)]
+            label = "converted-ffmpeg"
+        else:
+            cmd = [sox, str(src), "-c", "1", "-r", str(sample_rate), "-b", "8", "-e", "unsigned-integer", str(tmp_path)]
+            label = "converted-sox"
         subprocess.run(cmd, check=True)
+        out_info = wav_info(tmp_path)
+        if out_info is None or out_info[3] == 0:
+            raise ValueError("WAV file contains 0 audio frames")
         os.chmod(tmp_path, mode)
         os.replace(tmp_path, dst)
-        return "converted-sox"
+        return label
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
