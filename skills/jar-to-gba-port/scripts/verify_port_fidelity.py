@@ -1364,8 +1364,9 @@ PTR_DECL_PREFIX_RE = re.compile(
     r"(?:(?:static|inline|extern|virtual|constexpr|consteval|friend|const|volatile|"
     r"unsigned|signed|short|long|struct|class|enum|typename)\s+)*"
     r"[A-Za-z_][A-Za-z0-9_:]*\s*(?:<[^;=()]*>)?(?:\s+(?:const|volatile|unsigned|signed|short|long|int|char))*"
-    r"\s*(?:const\s*)?[*&]+(?:\s*const)?$"
+    r"(?:\s*[*&]+(?:\s*(?:const|volatile)\b)*)+$"
 )
+DEFAULT_LABEL_RE = re.compile(r"\bdefault\s*:(?!:)")
 
 
 def _is_call_site(line: str, match_start: int) -> bool:
@@ -1436,6 +1437,8 @@ def check_9_ui_screen_separation(
                 if saw_stmt:
                     active_cases = []
                     saw_stmt = False
+                    case_brace_depth = 0
+                    case_body_depth = 0
                 for m in case_matches:
                     norm_c = re.sub(r"\s+", "", m.group(1))
                     if norm_c in enum_to_name:
@@ -1443,6 +1446,11 @@ def check_9_ui_screen_separation(
                 after_case = line[case_matches[-1].end() :]
                 case_body_depth = 1 if after_case.lstrip().startswith("{") else 0
                 case_brace_depth = after_case.count("{") - after_case.count("}")
+            elif DEFAULT_LABEL_RE.search(line) and active_cases and saw_stmt:
+                active_cases = []
+                saw_stmt = False
+                case_brace_depth = 0
+                case_body_depth = 0
             elif active_cases:
                 case_brace_depth += line.count("{") - line.count("}")
             if active_cases:

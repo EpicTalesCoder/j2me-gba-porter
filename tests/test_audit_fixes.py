@@ -265,6 +265,29 @@ void step(GameState s, bool ok) {
             c9_braced = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
             self.assertEqual(c9_braced.errors, [])
 
+            # Allman-braced case above default: must not absorb default's drawFallback() call.
+            src_allman = """
+inline constexpr int kPlayableCharacterCount = 2;
+void step(GameState s) {
+    switch (s) {
+        case GameState::MainMenu:
+        {
+            drawMenu();
+            break;
+        }
+        case GameState::LevelCleared:
+            drawMenu();
+            break;
+        default:
+            drawFallback();
+            break;
+    }
+}
+"""
+            (root / "src" / "game.cpp").write_text(src_allman, encoding="utf-8")
+            c9_allman = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertTrue(any("drawMenu" in e for e in c9_allman.errors), c9_allman.errors)
+
             # Explicit screenshot override must reject empty PNGs, non-PNG files, and traversal paths.
             shot_dir = root / "qa" / "screenshots"
             (shot_dir / "empty.png").write_bytes(b"")
@@ -291,6 +314,10 @@ void step(GameState s, bool ok) {
                 "bool Loader::loadMap(int id) { return id == 0; }\n"
                 "void caller(bool ok) { if (ok) loadMap(0); }\n"
                 "unsigned char* keyframe();\n"
+                "const char* const* keyframe();\n"
+                "const char* const* Loader::keyframe();\n"
+                "struct Data* const* keyframe();\n"
+                "ns::Type<A, B>* const& keyframe();\n"
                 "const std::pair<int, int>* Loader::keyframe();\n"
             )
             _write_project(root, m, {"game.cpp": src}, data_files={"bg.bin": b"\x00", "p.bin": b"\x00"})
@@ -348,9 +375,11 @@ class AssetAndFontToolTests(unittest.TestCase):
             if shutil.which("ffmpeg"):
                 in_place = t / "inplace.wav"
                 _write_wav_with_list_chunk(in_place, 16000)
+                in_place.chmod(0o644)
                 status_ip = prep.convert_with_external(in_place, in_place, 16000)
                 self.assertEqual(status_ip, "converted-ffmpeg")
                 self.assertNotIn(b"LIST", in_place.read_bytes())
+                self.assertEqual(in_place.stat().st_mode & 0o777, 0o644)
 
     def test_gen_vn_font_extra_chars_and_both_compile_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -448,12 +477,20 @@ class AssetAndFontToolTests(unittest.TestCase):
             self.assertIn("unavailable or failed", r1.stderr)
             self.assertNotIn("PASSED", r1.stdout)
 
-            # 2) __aeabi_i2f emitted by nm -> must FAIL with exit 1.
-            nm_fail.write_text("#!/usr/bin/env bash\necho '08001234 T __aeabi_i2f'\n", encoding="utf-8")
+            # 2) Standard soft-float helpers emitted by nm -> must FAIL with exit 1.
+            for sym in ("__aeabi_i2f", "__aeabi_frsub", "__aeabi_cfcmpeq", "__aeabi_fneg", "__aeabi_h2f"):
+                nm_fail.write_text(f"#!/usr/bin/env bash\necho '08001234 T {sym}'\n", encoding="utf-8")
+                nm_fail.chmod(0o755)
+                r2 = subprocess.run(["bash", "-c", harness_fail], env=env, capture_output=True, text=True)
+                self.assertEqual(r2.returncode, 1, sym)
+                self.assertIn(sym, r2.stderr)
+
+            # 3) Integer/memory EABI helpers -> must PASS cleanly.
+            nm_fail.write_text("#!/usr/bin/env bash\nprintf '08001234 T __aeabi_idiv\\n08001240 T __aeabi_memcpy\\n'\n", encoding="utf-8")
             nm_fail.chmod(0o755)
-            r2 = subprocess.run(["bash", "-c", harness_fail], env=env, capture_output=True, text=True)
-            self.assertEqual(r2.returncode, 1)
-            self.assertIn("__aeabi_i2f", r2.stderr)
+            r3 = subprocess.run(["bash", "-c", harness_fail], env=env, capture_output=True, text=True)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertIn("Soft-float check PASSED", r3.stdout)
 
 
 if __name__ == "__main__":

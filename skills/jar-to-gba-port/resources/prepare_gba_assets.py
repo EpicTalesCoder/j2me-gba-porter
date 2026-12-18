@@ -698,14 +698,17 @@ def convert_with_external(src: Path, dst: Path, sample_rate: int) -> Optional[st
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
+        mode = (dst.stat().st_mode & 0o777) if dst.exists() else 0o644
         if ffmpeg:
             cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(src), "-ac", "1", "-ar", str(sample_rate),
                    "-acodec", "pcm_u8", "-fflags", "+bitexact", "-map_metadata", "-1", str(tmp_path)]
             subprocess.run(cmd, check=True)
+            os.chmod(tmp_path, mode)
             os.replace(tmp_path, dst)
             return "converted-ffmpeg"
         cmd = [sox, str(src), "-c", "1", "-r", str(sample_rate), "-b", "8", "-e", "unsigned-integer", str(tmp_path)]
         subprocess.run(cmd, check=True)
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, dst)
         return "converted-sox"
     except Exception:

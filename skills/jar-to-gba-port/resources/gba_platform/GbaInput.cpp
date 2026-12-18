@@ -118,9 +118,6 @@ void GbaInput::init(const GbaKeyConfig& cfg) {
     g_cfg = cfg;
     g_lastRaw = RawGbaButtons{};
     g_currBtn.fill(false);
-    g_prevBtn.fill(false);
-    g_suppressUntilRelease.fill(false);
-    g_repTimer.fill(0);
     g_wheel.init();
     resetAllState();
 }
