@@ -1323,12 +1323,274 @@ def check_8_fidelity_report(project_dir: Path, strict: bool) -> CheckResult:
     return res
 
 
+UI_STATE_NAME_RE = re.compile(r"^(?:Splash|Menu|Overlay|Confirm|Dialog)", re.IGNORECASE)
+DRAW_CALL_RE = re.compile(r"\b(draw[A-Z][A-Za-z0-9_]*)\s*\(")
+CASE_LABEL_RE = re.compile(r"\bcase\s+([A-Za-z_][A-Za-z0-9_:]*)\s*:(?!:)")
+
+
+def _norm_ident(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def _ui_family_key(state_name: str) -> str:
+    n = _norm_ident(state_name)
+    for stem in ("winsilver", "wingoldgreen", "win"):
+        if stem in n:
+            return "win"
+    if "fail" in n:
+        return "fail"
+    if "quickmenu" in n or "quickbuild" in n:
+        return "quickmenu"
+    if n in ("menuhelp", "menuabout"):
+        return "docviewer"
+    return n
+
+
+def check_9_ui_screen_separation(
+    manifest: dict[str, Any], cpp_files: list[PreprocessedCppFile], strict: bool
+) -> CheckResult:
+    """Prevent collapsing unrelated Menu*/Overlay* states into one bare fallback renderer."""
+    res = CheckResult(
+        check_id="check_9_ui_screen_separation",
+        title="UI Screen & Overlay Renderer Separation",
+        rules=["R4", "R10"],
+    )
+    gs = manifest.get("game_states")
+    entries = gs.get("entries") if isinstance(gs, dict) else None
+    if not isinstance(entries, list):
+        return res
+
+    ui_entries: list[tuple[str, str]] = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        name = str(e.get("name", "")).strip()
+        ce = str(e.get("cpp_enum", "")).strip()
+        if name and ce and UI_STATE_NAME_RE.match(name):
+            ui_entries.append((name, ce))
+
+    if not ui_entries:
+        return res
+
+    approved_merges: set[str] = set()
+    for dev in manifest.get("hardware_deviations") or []:
+        if isinstance(dev, dict) and dev.get("user_approved") is True:
+            for nm in dev.get("merged_ui_states") or []:
+                approved_merges.add(_norm_ident(str(nm)))
+
+    enum_to_name = {re.sub(r"\s+", "", ce): nm for nm, ce in ui_entries}
+    state_draw_calls: dict[str, set[str]] = {}
+
+    for cf in cpp_files:
+        # Walk lines tracking fallthrough `case <enum>:` labels until `break;` / `return;`.
+        active_cases: list[str] = []
+        saw_stmt = False
+        for idx, line in enumerate(cf.code_lines):
+            if cf.host_only_mask[idx]:
+                continue
+            cases = CASE_LABEL_RE.findall(line)
+            if cases:
+                if saw_stmt:
+                    active_cases = []
+                    saw_stmt = False
+                for raw_c in cases:
+                    norm_c = re.sub(r"\s+", "", raw_c)
+                    if norm_c in enum_to_name:
+                        active_cases.append(enum_to_name[norm_c])
+            if active_cases:
+                calls = DRAW_CALL_RE.findall(line)
+                if calls:
+                    for st in active_cases:
+                        state_draw_calls.setdefault(st, set()).update(calls)
+                    saw_stmt = True
+                elif not cases and line.strip() and not line.strip().startswith(("}", "{")):
+                    saw_stmt = True
+                if re.search(r"\b(?:break|return)\s*;", line):
+                    active_cases = []
+                    saw_stmt = False
+
+    fn_to_states: dict[str, list[str]] = {}
+    missing_dispatch: list[str] = []
+    for name, ce in ui_entries:
+        calls = state_draw_calls.get(name, set())
+        if not calls:
+            missing_dispatch.append(f"{name} ({ce})")
+            continue
+        sig = "+".join(sorted(calls))
+        fn_to_states.setdefault(sig, []).append(name)
+
+    for miss in missing_dispatch:
+        msg = f"UI state '{miss}' has no dedicated `case` -> `draw*()` dispatch in src/ (merged into default fallback?)."
+        if strict:
+            res.errors.append(msg)
+        else:
+            res.warnings.append(msg)
+
+    for sig, names in sorted(fn_to_states.items()):
+        if len(names) < 2:
+            continue
+        families = {_ui_family_key(n) for n in names}
+        unapproved = [n for n in names if _norm_ident(n) not in approved_merges]
+        if len(families) > 1 and len(unapproved) >= 2:
+            msg = (
+                f"Unrelated UI states {names} share the same renderer [{sig}] "
+                "(give each distinct screen/overlay its own draw function or add user_approved merged_ui_states)."
+            )
+            if strict:
+                res.errors.append(msg)
+            else:
+                res.warnings.append(msg)
+
+    res.stats["ui_states_checked"] = len(ui_entries)
+    res.stats["renderer_groups"] = fn_to_states
+    return res
+
+
+def check_10_runtime_asset_consumption(
+    manifest: dict[str, Any], project_dir: Path, cpp_files: list[PreprocessedCppFile], strict: bool
+) -> CheckResult:
+    """Catch offline-only binaries embedded in ROM (e.g. data/p.bin) and dead parsed_at_runtime accessors."""
+    res = CheckResult(
+        check_id="check_10_runtime_asset_consumption",
+        title="Runtime Asset Consumption & Dead ROM Binary Scan",
+        rules=["R1", "R3"],
+    )
+    inv = manifest.get("binary_assets_inventory")
+    if not isinstance(inv, list):
+        return res
+
+    non_host_corpus = "\n".join(
+        line
+        for cf in cpp_files
+        for idx, line in enumerate(cf.code_lines)
+        if not cf.host_only_mask[idx]
+    )
+    data_dir = project_dir / "data"
+    dead_offline = 0
+    dead_runtime = 0
+
+    for entry in inv:
+        if not isinstance(entry, dict):
+            continue
+        rp = str(entry.get("raw_path", "")).strip()
+        stem = Path(normalize_rel_path(rp)).stem
+        status = str(entry.get("status", "")).strip()
+        if status == "converted_offline" and stem and re.match(r"^[A-Za-z0-9_]+$", stem):
+            bin_path = data_dir / f"{stem}.bin"
+            hdr_inc = re.search(rf'#\s*include\s*"{re.escape(stem)}_bin\.h"', non_host_corpus)
+            if bin_path.is_file() or hdr_inc:
+                dead_offline += 1
+                msg = (
+                    f"Offline-only asset '{rp}' (status=converted_offline) is still embedded in ROM "
+                    f"(data/{stem}.bin={bin_path.is_file()}, include={bool(hdr_inc)})."
+                )
+                if strict:
+                    res.errors.append(msg)
+                else:
+                    res.warnings.append(msg)
+
+        if status == "parsed_at_runtime":
+            rt_sym = str(entry.get("runtime_symbol", "")).strip()
+            if not rt_sym and stem == "k0":
+                rt_sym = "keyframe"
+            if rt_sym:
+                leaf = rt_sym.split("::")[-1].strip()
+                if leaf and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", leaf):
+                    # Require at least one call site beyond declaration/definition.
+                    call_hits = 0
+                    decl_re = re.compile(
+                        rf"\b(?:int\d*_t|uint\d*_t|void|bool|size_t|auto|static|inline)\b[^;\n]*\b{re.escape(leaf)}\s*\("
+                    )
+                    call_re = re.compile(rf"(?:\.|->|::|\s){re.escape(leaf)}\s*\(")
+                    for cf in cpp_files:
+                        for idx, line in enumerate(cf.code_lines):
+                            if cf.host_only_mask[idx]:
+                                continue
+                            if not call_re.search(line):
+                                continue
+                            if decl_re.search(line) or re.search(rf"\b[A-Za-z_][A-Za-z0-9_]*\s*::\s*{re.escape(leaf)}\s*\(", line):
+                                continue
+                            call_hits += 1
+                    if call_hits == 0:
+                        dead_runtime += 1
+                        msg = (
+                            f"Runtime asset '{rp}' accessor '{rt_sym}()' has 0 call sites in src/ "
+                            "(dead embedded ROM data!)."
+                        )
+                        if strict:
+                            res.errors.append(msg)
+                        else:
+                            res.warnings.append(msg)
+
+    res.stats["dead_offline_embeds"] = dead_offline
+    res.stats["dead_runtime_accessors"] = dead_runtime
+    return res
+
+
+def check_11_screenshot_coverage(
+    manifest: dict[str, Any], project_dir: Path, strict: bool
+) -> CheckResult:
+    """Require real PNG screenshots covering every distinct UI GameState."""
+    res = CheckResult(
+        check_id="check_11_screenshot_coverage",
+        title="Per-State mGBA Screenshot Coverage",
+        rules=["R10"],
+    )
+    shot_dir = project_dir / "qa" / "screenshots"
+    if not shot_dir.is_dir():
+        msg = f"Missing screenshot directory: {shot_dir} (capture all UI screens on real mGBA)."
+        if strict:
+            res.errors.append(msg)
+        else:
+            res.warnings.append(msg)
+        return res
+
+    pngs = sorted(p.name for p in shot_dir.glob("*.png") if p.is_file() and p.stat().st_size > 100)
+    norm_pngs = [_norm_ident(Path(n).stem) for n in pngs]
+    res.stats["screenshot_count"] = len(pngs)
+
+    gs = manifest.get("game_states")
+    entries = gs.get("entries") if isinstance(gs, dict) else None
+    if not isinstance(entries, list):
+        return res
+
+    missing: list[str] = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        name = str(e.get("name", "")).strip()
+        if not name or not UI_STATE_NAME_RE.match(name):
+            continue
+        override = str(e.get("screenshot", "")).strip()
+        if override:
+            ok = (shot_dir / override).is_file()
+        else:
+            target = _norm_ident(name)
+            short_target = _norm_ident(re.sub(r"^(?:Menu|Overlay)_?", "", name, flags=re.IGNORECASE))
+            ok = any((target in p or (len(short_target) >= 4 and short_target in p)) for p in norm_pngs)
+        if not ok:
+            missing.append(name)
+
+    res.stats["missing_ui_screenshots"] = missing
+    if missing:
+        msg = (
+            f"Missing mGBA screenshots in qa/screenshots/ for {len(missing)} UI state(s): "
+            + ", ".join(missing)
+        )
+        if strict:
+            res.errors.append(msg)
+        else:
+            res.warnings.append(msg)
+    return res
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="verify_port_fidelity.py",
         description=(
             "Machine-enforced 1:1 fidelity gate for J2ME / 2D mobile -> GBA (Butano) ports. "
             "Validates PORT_AUDIT_MANIFEST.json, character/state/map/class/asset parity, "
+            "UI screen separation, runtime asset usage, screenshot coverage, "
             "forbidden GBA/shortcut patterns in src/, and FIDELITY_REPORT.md sign-off."
         ),
     )
@@ -1346,7 +1608,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--strict",
         action="store_true",
         help="Strict release-gate mode: fail on shortcut markers, unchecked FIDELITY_REPORT boxes, "
-        "unaccounted binary assets, and unverified formula vectors.",
+        "unaccounted binary assets, merged UI renderers, dead ROM binaries, missing UI screenshots, "
+        "and unverified formula vectors.",
     )
     parser.add_argument(
         "--skip-decompiled-check",
@@ -1440,6 +1703,10 @@ def main(argv: list[str] | None = None) -> int:
 
     checks.append(check_7_anti_shortcut_and_gba_patterns(project_dir, cpp_files, strict=args.strict))
     checks.append(check_8_fidelity_report(project_dir, strict=args.strict))
+    if manifest is not None:
+        checks.append(check_9_ui_screen_separation(manifest, cpp_files, strict=args.strict))
+        checks.append(check_10_runtime_asset_consumption(manifest, project_dir, cpp_files, strict=args.strict))
+        checks.append(check_11_screenshot_coverage(manifest, project_dir, strict=args.strict))
 
     total_errors = sum(len(c.errors) for c in checks)
     total_warnings = sum(len(c.warnings) for c in checks)
