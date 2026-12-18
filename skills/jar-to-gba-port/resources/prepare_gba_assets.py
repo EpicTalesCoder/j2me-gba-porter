@@ -486,19 +486,39 @@ def convert_image_to_gba(
     rgba = img.convert("RGBA")
     w, h = rgba.size
 
-    if scale is not None and abs(scale - 1.0) > 1e-9:
-        nw = max(1, int(round(w * scale)))
-        nh = max(1, int(round(h * scale)))
-        rgba = rgba.resize((nw, nh), Image.Resampling.NEAREST)
-        if frame is not None:
-            frame = (max(1, int(round(frame[0] * scale))), max(1, int(round(frame[1] * scale))))
-        w, h = rgba.size
-
     auto_classified = asset_type == "auto" and frame is None
     if frame is not None:
         asset_type = "sprite"
     elif asset_type == "auto":
         asset_type = classify_asset_type(w, h, "auto")
+
+    orig_frames: Optional[list["Image.Image"]] = None
+    if scale is not None and abs(scale - 1.0) > 1e-9:
+        if frame is not None:
+            fw, fh = frame
+            cols = max(1, w // fw)
+            rows = max(1, h // fh)
+            if w % fw or h % fh:
+                warnings.append(f"image {w}x{h} is not a multiple of frame {fw}x{fh}; partial frames dropped")
+            nfw = max(1, int(round(fw * scale)))
+            nfh = max(1, int(round(fh * scale)))
+            orig_frames = [
+                rgba.crop(((fi % cols) * fw, (fi // cols) * fh, (fi % cols + 1) * fw, (fi // cols + 1) * fh))
+                .resize((nfw, nfh), Image.Resampling.NEAREST)
+                for fi in range(cols * rows)
+            ]
+            # Stack scaled frames vertically before quantizing so every frame shares one palette.
+            strip = Image.new("RGBA", (nfw, nfh * len(orig_frames)), (0, 0, 0, 0))
+            for fi, fr in enumerate(orig_frames):
+                strip.paste(fr, (0, fi * nfh))
+            rgba = strip
+            frame = (nfw, nfh)
+            w, h = rgba.size
+        else:
+            nw = max(1, int(round(w * scale)))
+            nh = max(1, int(round(h * scale)))
+            rgba = rgba.resize((nw, nh), Image.Resampling.NEAREST)
+            w, h = rgba.size
 
     if asset_type == "regular_bg" and crop_max is not None and (w > crop_max[0] or h > crop_max[1]):
         rgba = rgba.crop((0, 0, min(w, crop_max[0]), min(h, crop_max[1])))
@@ -525,7 +545,7 @@ def convert_image_to_gba(
                 raise ValueError(f"Sprite frame {fw}x{fh} exceeds the largest GBA sprite (64x64)")
             cols = max(1, w // fw)
             rows = max(1, h // fh)
-            if w % fw or h % fh:
+            if orig_frames is None and (w % fw or h % fh):
                 warnings.append(f"image {w}x{h} is not a multiple of frame {fw}x{fh}; partial frames dropped")
             frames = cols * rows
             canvas = Image.new("P", (shape[0], shape[1] * frames), 0)
@@ -648,10 +668,17 @@ def convert_wav_python(src: Path, dst: Path, sample_rate: int) -> str:
     if nframes == 0:
         raise ValueError("WAV file contains 0 audio frames")
     if rate == sample_rate and channels == 1 and sampwidth == 1:
-        if src.resolve() != dst.resolve():
-            shutil.copyfile(src, dst)
-        return "copied"
+        # Rewrite through `wave` instead of raw copy so trailing INFO/LIST metadata chunks are stripped.
+        with wave.open(str(dst), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(1)
+            out.setframerate(sample_rate)
+            out.writeframes(frames)
+        return "copied-clean"
     mono = _decode_pcm_to_mono_float(frames, sampwidth, channels)
+    if rate != sample_rate:
+        print(f"      note: resampling '{src.name}' ({rate}->{sample_rate} Hz) with linear fallback; "
+              f"install ffmpeg/sox for filtered resampling.", file=sys.stderr)
     mono = _resample_linear(mono, rate, sample_rate)
     pcm = bytes(max(0, min(255, int(round(s * 127.0)) + 128)) for s in mono)
     with wave.open(str(dst), "wb") as out:
@@ -667,7 +694,7 @@ def convert_with_external(src: Path, dst: Path, sample_rate: int) -> Optional[st
     sox = shutil.which("sox")
     if ffmpeg:
         cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(src), "-ac", "1", "-ar", str(sample_rate),
-               "-acodec", "pcm_u8", str(dst)]
+               "-acodec", "pcm_u8", "-fflags", "+bitexact", "-map_metadata", "-1", str(dst)]
         subprocess.run(cmd, check=True)
         return "converted-ffmpeg"
     if sox:
@@ -696,7 +723,7 @@ def render_midi(src: Path, dst_wav: Path, sample_rate: int) -> bool:
 
 
 def convert_audio_file(src_path: Path, dst_wav: Path, sample_rate: int, midi_to_wav: bool) -> str:
-    """Returns: copied | converted-* | needs-tracker | skipped."""
+    """Returns: copied-* | converted-* | needs-tracker | skipped."""
     ext = src_path.suffix.lower()
     if ext in MIDI_EXTS:
         if not midi_to_wav:
@@ -707,21 +734,24 @@ def convert_audio_file(src_path: Path, dst_wav: Path, sample_rate: int, midi_to_
                 print(f"[WARN] --midi-to-wav: cannot render '{src_path.name}' (needs timidity, or fluidsynth + "
                       f"GBA_SOUNDFONT=<file.sf2>).", file=sys.stderr)
                 return "skipped"
+            status = convert_with_external(tmp_wav, dst_wav, sample_rate)
+            if status is not None:
+                return status
             if wav_info(tmp_wav) is not None:
                 return convert_wav_python(tmp_wav, dst_wav, sample_rate)
-            status = convert_with_external(tmp_wav, dst_wav, sample_rate)
-            return status or "skipped"
+            return "skipped"
+
+    # Prefer ffmpeg/sox (anti-aliased resampling + metadata stripping) whenever installed.
+    status = convert_with_external(src_path, dst_wav, sample_rate)
+    if status is not None:
+        return status
 
     if ext in WAV_EXTS and wav_info(src_path) is not None:
         return convert_wav_python(src_path, dst_wav, sample_rate)
 
-    # Compressed / non-PCM sources (ogg, mp3, amr, ADPCM wav...) need ffmpeg or sox.
-    status = convert_with_external(src_path, dst_wav, sample_rate)
-    if status is None:
-        print(f"[WARN] '{src_path.name}': not PCM WAV and neither 'ffmpeg' nor 'sox' is on PATH; cannot convert "
-              f"to 8-bit mono {sample_rate} Hz WAV.", file=sys.stderr)
-        return "skipped"
-    return status
+    print(f"[WARN] '{src_path.name}': not PCM WAV and neither 'ffmpeg' nor 'sox' is on PATH; cannot convert "
+          f"to 8-bit mono {sample_rate} Hz WAV.", file=sys.stderr)
+    return "skipped"
 
 
 # --------------------------------------------------------------------------------------------------
@@ -932,7 +962,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             except (subprocess.CalledProcessError, wave.Error, ValueError, OSError) as exc:
                 print(f"[WARN] Audio conversion failed for {rel}: {exc}", file=sys.stderr)
                 status = "skipped"
-            if status in ("copied",) or status.startswith("converted"):
+            if status.startswith("copied") or status.startswith("converted"):
                 info = wav_info(dst_wav)
                 secs = (info[3] / info[0]) if info else 0.0
                 print(f"[SFX] {rel} -> audio/{dst_wav.name} ({status}, {secs:.2f}s, bn::sound_items::{stem})")

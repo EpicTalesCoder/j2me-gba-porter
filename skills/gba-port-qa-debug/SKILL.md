@@ -53,7 +53,7 @@ Zero tolerance for hallucinated maps, wrong states, invented characters, or stub
   ```bash
   python3 ../jar-to-gba-port/scripts/verify_port_fidelity.py --strict --project-dir <project_dir>
   ```
-  Resolves every failure before retrying: missing/malformed `PORT_AUDIT_MANIFEST.json`, `cpp_count_symbol` != `playable_characters.exact_count`, missing `game_states[].cpp_enum` in `src/`, missing `maps[].raw_asset` on disk, unaccounted `.java` classes or binary data assets (`.map`/`.dat`/`.bin`/`.lvl`/`.tmx`/`.pak`/`.ui`/`.str`/`.tbl`), banned shortcut markers (`TODO`, `FIXME`, `STUB`, `PLACEHOLDER`, `DUMMY_MAP`, `FAKE_CHAR`, etc.), forbidden GBA heap/float/RTTI/exception patterns, or unchecked `- [ ]` boxes in `FIDELITY_REPORT.md`.
+  Resolves every failure before retrying: missing/malformed `PORT_AUDIT_MANIFEST.json`, `cpp_count_symbol` != `playable_characters.exact_count`, missing `game_states[].cpp_enum` in `src/`, missing `maps[].raw_asset` on disk, unaccounted `.java` classes or raw asset files (all files except `META-INF/` and `*.class`), banned shortcut markers (`TODO`, `FIXME`, `STUB`, `PLACEHOLDER`, `DUMMY_MAP`, `FAKE_CHAR`, etc.), forbidden GBA heap/float/RTTI/exception patterns, unchecked `- [ ]` boxes in `FIDELITY_REPORT.md`, merged/missing UI state renderers, dead ROM binaries, or missing UI screenshots.
 - **Run Unified Build + Host Parity + Fidelity Gate:**
   ```bash
   ../jar-to-gba-port/scripts/build_and_verify_gba.sh --with-host-tests --fidelity-gate [--docker] <project_dir>
@@ -139,4 +139,9 @@ Zero tolerance for hallucinated maps, wrong states, invented characters, or stub
    # Or inside Docker (devkitpro/devkitarm):
    BUTANO=/path/to/butano ../jar-to-gba-port/scripts/build_and_verify_gba.sh --docker --with-host-tests --fidelity-gate <project_dir>
    ```
-   *(Ubuntu/Debian: `sudo apt-get install mgba-sdl gdb-multiarch`; script auto-discovers `/usr/games/mgba`, runs `verify_port_fidelity.py --strict`, enforces 0 warnings in project sources and `IWRAM <= 32768`, `EWRAM <= 262144`, `ROM <= 33554432`, and verifies `120` VBlank frames of `bn::core::update()` with zero hang/assert.)*
+   *(Ubuntu/Debian: `sudo apt-get install mgba-sdl gdb-multiarch`; script auto-discovers `/usr/games/mgba`, runs `verify_port_fidelity.py --strict`, enforces 0 warnings in project sources and `IWRAM <= 32768`, `EWRAM <= 262144`, `ROM <= 33554432`, checks 0 `__aeabi_f*`/`__aeabi_d*` soft-float symbols and `SRAM_V*`, and verifies `120` VBlank frames of `bn::core::update()` with zero hang/assert. Pass `--support <cpp>` when host parity tests link extra project `.cpp` files.)*
+
+### B9. Verified Butano 21.x Gotchas
+1. **`DATA := data` only embeds `*.bin`:** `butano_dka.mak` only defines a build rule for `*.bin` → `*_bin.h`; rename raw `.blm`/`.map`/`.dat` assets to `*.bin` before putting them in `data/`.
+2. **`bn::window::outside()` vs `external()`:** `WINOUT` is `bn::window::outside()` (`bn::window::external()` maps to `WIN1`). Guard `set_show_all()` / `set_show_bg(..., false)` so they run once on entry instead of every frame (Butano caches `visible_in_windows`).
+3. **`-nodefaultlibs` omits libc `strlen`/`strcmp`:** Use `gba_engine::cstrLen` / `cstrEquals` from [GbaTypes.hpp](../jar-to-gba-port/resources/gba_engine/GbaTypes.hpp) instead of `std::strlen` / `std::strcmp`.

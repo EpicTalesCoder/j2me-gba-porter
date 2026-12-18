@@ -83,10 +83,14 @@ Each object in `game_states.entries`:
 - `cpp_enum` (`string`, required, non-empty, unique): Exact C++ enum identifier used in `src/` (recommended qualified form, e.g., `"GameState::CharSelect"`)
 - `transitions` (`array<string>`, required): Non-empty list of legal destination state names (may be empty `[]` ONLY when `terminal: true`)
 - `terminal` (`boolean`, optional, default `false`): Set `true` ONLY for genuine terminal states with no outgoing edges
+- `is_ui` (`boolean`, optional): Explicitly mark a state as UI (`true`) or non-UI (`false`) for Checks 9 and 11; when omitted, all states are treated as UI except `playing`, `gameplay`, `ingame`, `world`, `overworld`, `field`, `stage`, `battle`, `combat`, `init`, `boot`, `dead`, and `endloop`
+- `ui_group` (`string`, optional): Shared group key for UI states that intentionally share one renderer function in Check 9
+- `screenshot` (`string`, optional): Explicit PNG filename under `qa/screenshots/` for Check 11
 - Optional metadata: `on_enter_notes` (`string`), `on_exit_notes` (`string`)
 
-**Exact C++ Enum Check (`verify_port_fidelity.py` Check 3):**
+**Exact C++ Enum & Transition Check (`verify_port_fidelity.py` Check 3):**
 - Verifies every `cpp_enum` string actually appears in `src/` (proving no declared state was silently skipped).
+- Verifies every entry in `transitions` matches a declared state name (warning in default mode, **FAIL** under `--strict`).
 
 ---
 
@@ -138,7 +142,7 @@ Each object in `java_class_inventory`:
 
 ---
 
-### 2.5 `binary_assets_inventory` (Validator Check 6 — Rules `R1`, `R3`)
+### 2.5 `binary_assets_inventory` (Validator Checks 6 & 10 — Rules `R1`, `R3`)
 
 Enforces complete accounting of original maps, sprites, BGs, audio, string tables, and packed binary data.
 
@@ -151,17 +155,21 @@ Each object in `binary_assets_inventory`:
   - `"converted_offline"` — Converted via `prepare_gba_assets.py` / `gen_vn_font_gba.py` into `graphics/` or `audio/`
   - `"stripped_unused"` — Proven dead/unreferenced or SMS/ad-only asset (explain in `consumer`)
 - `consumer` (`string`, required, non-empty): Exact C++ loader symbol, generated `graphics/`/`audio/` output, or removal proof
+- `runtime_symbol` (`string`, optional): For `"parsed_at_runtime"` entries, C++ accessor function name (checked by Check 10 for at least one non-declaration call site in `src/`)
 
-**Unaccounted Binary File Check (`verify_port_fidelity.py` Check 6):**
-- Whenever `decompiled_java/raw_assets/` exists, scans for binary/data/map/string files matching extensions:
-  `.map`, `.dat`, `.bin`, `.lvl`, `.tmx`, `.pak`, `.ui`, `.str`, `.tbl`
-- Warns in default mode and **FAILS** under `--strict` if any such file is missing from `binary_assets_inventory`.
+**Unaccounted Raw Asset Check (`verify_port_fidelity.py` Check 6):**
+- Whenever `decompiled_java/raw_assets/` or `demake_assets/` exists, scans **all resource files** except `META-INF/` and `*.class`.
+- Warns in default mode and **FAILS** under `--strict` if any resource file is missing from `binary_assets_inventory`.
+
+**Runtime Asset Consumption Check (`verify_port_fidelity.py` Check 10):**
+- Flags `"converted_offline"` entries that still exist as `data/<stem>_<ext>.bin` (or `data/<stem>.bin` when extension is empty/`.bin`) or `#include "<name>_bin.h"` in `src/`.
+- Flags `"parsed_at_runtime"` entries whose `runtime_symbol` has zero call sites in non-`HOST_QA_TEST` `src/`.
 
 ---
 
 ### 2.6 `formulas_and_mechanics` (Rule `R5`)
 
-Records core gameplay formulas verified against decompiled Java integer arithmetic.
+Records core gameplay formulas verified against decompiled Java integer arithmetic. Must be non-empty under `--strict` (warns in default mode if `[]`).
 
 Each object in `formulas_and_mechanics`:
 - `name` (`string`, required, non-empty): Unique formula identifier (e.g., `"physical_damage"`, `"exp_next_level"`, `"gravity_step"`)
@@ -195,6 +203,11 @@ Each object in `hardware_deviations`:
 - `gba_adaptation` (`string`, required, non-empty): Exact GBA implementation
 - `justification` (`string`, required, non-empty): Hardware constraint and proof that gameplay content is preserved (or user approval note if any cut was unavoidable)
 - `user_approved` (`boolean`, optional): Required `true` if the entry involves any content-visible compromise
+- `merged_ui_states` (`array<string>`, optional): State names approved to share a renderer function in Check 9 (only honored when `user_approved: true`)
+
+### 2.9 UI Renderer Separation & Screenshot Coverage (Checks 9 & 11)
+- **Check 9 (`check_9_ui_screen_separation`):** Ensures every UI state has a `case <cpp_enum>:` dispatch calling a `draw*()` / `render*()` function and distinct UI states do not share the same renderer unless they share `ui_group` or appear in a `user_approved` `merged_ui_states` entry.
+- **Check 11 (`check_11_screenshot_coverage`):** Requires a non-empty PNG (`> 100 B`) in `qa/screenshots/` matching each UI state (`screenshot` override filename, normalized state name, or stripped `Menu`/`Overlay` prefix when `>= 4` chars).
 
 ---
 

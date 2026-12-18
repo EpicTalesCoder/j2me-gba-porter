@@ -38,17 +38,6 @@ VALID_ASSET_KINDS = {
     "other",
 }
 VALID_ASSET_STATUSES = {"parsed_at_runtime", "converted_offline", "stripped_unused"}
-TRACKED_BINARY_EXTS = {
-    ".map",
-    ".dat",
-    ".bin",
-    ".lvl",
-    ".tmx",
-    ".pak",
-    ".ui",
-    ".str",
-    ".tbl",
-}
 CPP_SOURCE_EXTS = {".h", ".hpp", ".hh", ".c", ".cc", ".cpp", ".cxx", ".inc"}
 FAKE_RAW_ASSET_VALUES = {
     "none",
@@ -105,8 +94,12 @@ FORBIDDEN_GBA_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "operator new (heap)",
         re.compile(r"\bnew\b(?!\s*\(\s*(?!std\s*::\s*nothrow\b)[^)]+\))"),
     ),
+    ("delete (heap)", re.compile(r"\bdelete\b")),
     ("throw (exceptions disabled)", re.compile(r"\bthrow\b")),
+    ("try (exceptions disabled)", re.compile(r"\btry\b")),
+    ("catch (exceptions disabled)", re.compile(r"\bcatch\b")),
     ("dynamic_cast (RTTI disabled)", re.compile(r"\bdynamic_cast\b")),
+    ("typeid (RTTI disabled)", re.compile(r"\btypeid\b")),
     ("float (no GBA FPU)", re.compile(r"\bfloat\b")),
     ("double (no GBA FPU)", re.compile(r"\bdouble\b")),
 ]
@@ -216,6 +209,14 @@ def strip_cpp_comments_and_literals(source: str) -> list[str]:
                 mode = "STRING"
                 continue
             if ch == "'":
+                # C++14 digit separator (e.g. 1'000, 0xFF'AA), not a char literal (skip u8'x').
+                prev = source[i - 1] if i > 0 else ""
+                is_u8_prefix = i >= 2 and source[i - 2 : i] == "u8"
+                hex_digits = "0123456789abcdefABCDEF"
+                if prev in hex_digits and nxt in hex_digits and not is_u8_prefix:
+                    out.append("'")
+                    i += 1
+                    continue
                 out.append("'")
                 i += 1
                 mode = "CHAR"
@@ -475,6 +476,12 @@ def check_1_manifest_schema(
     elif not isinstance(formulas, list):
         res.errors.append("'formulas_and_mechanics' must be an array.")
     else:
+        if len(formulas) == 0:
+            msg = "formulas_and_mechanics is empty (record core gameplay/math formulas and verify golden vectors)."
+            if strict:
+                res.errors.append(msg)
+            else:
+                res.warnings.append(msg)
         unverified = 0
         for idx, entry in enumerate(formulas):
             if not isinstance(entry, dict):
@@ -716,16 +723,16 @@ def check_2_playable_characters(
                     "(Do NOT invent extra playable characters or drop original ones.)"
                 )
         if not numeric_defs and strict:
-            res.warnings.append(
+            res.errors.append(
                 f"C++ symbol '{sym}' was referenced in src/ but no literal numeric definition "
-                "(`constexpr`/`const`/`#define`/enum) was parsed; verify its value manually."
+                "(`constexpr`/`const`/`#define`/enum) was parsed; define it as a literal constant."
             )
 
     return res
 
 
 def check_3_game_states(
-    manifest: dict[str, Any], cpp_files: list[PreprocessedCppFile]
+    manifest: dict[str, Any], cpp_files: list[PreprocessedCppFile], strict: bool = False
 ) -> CheckResult:
     res = CheckResult(
         check_id="check_3_game_states",
@@ -817,7 +824,7 @@ def check_3_game_states(
                         f"game_states.entries[{idx}].transitions[{t_idx}] must be a non-empty string."
                     )
 
-    # Warn if identifier-like transition targets don't match any declared state name/cpp_enum
+    # Error under --strict (warn otherwise) if identifier-like transition targets don't match any declared state
     ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_:]*$")
     for entry in entries:
         if not isinstance(entry, dict) or not isinstance(entry.get("transitions"), list):
@@ -826,10 +833,14 @@ def check_3_game_states(
             if isinstance(target, str):
                 t = target.strip()
                 if t and ident_re.match(t) and t not in declared_targets:
-                    res.warnings.append(
+                    msg = (
                         f"State '{entry.get('name')}' lists transition target '{t}' which is not "
                         "in game_states.entries (check spelling or missing state)."
                     )
+                    if strict:
+                        res.errors.append(msg)
+                    else:
+                        res.warnings.append(msg)
 
     # Build combined non-host code corpus for fast enum lookup
     non_host_corpus = "\n".join(
@@ -1170,7 +1181,7 @@ def check_6_binary_assets(
             else:
                 res.warnings.append(msg)
 
-    # Scan for unaccounted binary/map/data files on disk
+    # Scan for unaccounted raw asset files (all extensions except .class bytecode and META-INF/ metadata)
     unaccounted_files = 0
     for root in raw_roots:
         for dirpath, dirnames, filenames in os.walk(root):
@@ -1178,14 +1189,12 @@ def check_6_binary_assets(
             for fname in sorted(filenames):
                 fpath = Path(dirpath) / fname
                 rel = fpath.relative_to(root).as_posix()
-                if rel.startswith("META-INF/"):
-                    continue
-                if fpath.suffix.lower() not in TRACKED_BINARY_EXTS:
+                if rel.startswith("META-INF/") or fpath.suffix.lower() == ".class":
                     continue
                 if rel not in seen_paths:
                     unaccounted_files += 1
                     msg = (
-                        f"Unaccounted binary/map/data file in raw assets: '{rel}' "
+                        f"Unaccounted resource file in raw assets: '{rel}' "
                         "(add to binary_assets_inventory with kind/status/consumer)."
                     )
                     if strict:
@@ -1243,7 +1252,10 @@ def check_7_anti_shortcut_and_gba_patterns(
             if not stripped or pp_skip_re.match(stripped):
                 continue
             for label, pat in FORBIDDEN_GBA_PATTERNS:
-                if not pat.search(code_line):
+                target_line = (
+                    re.sub(r"=\s*delete\b", "", code_line) if label == "delete (heap)" else code_line
+                )
+                if not pat.search(target_line):
                     continue
                 if label == "free() (heap)" and FREE_METHOD_DECL_RE.search(code_line):
                     continue
@@ -1323,33 +1335,56 @@ def check_8_fidelity_report(project_dir: Path, strict: bool) -> CheckResult:
     return res
 
 
-UI_STATE_NAME_RE = re.compile(r"^(?:Splash|Menu|Overlay|Confirm|Dialog)", re.IGNORECASE)
-DRAW_CALL_RE = re.compile(r"\b(draw[A-Z][A-Za-z0-9_]*)\s*\(")
+NON_UI_STATE_RE = re.compile(
+    r"^(?:playing|gameplay|ingame|world|overworld|field|stage|battle|combat|init|boot|dead|endloop)$",
+    re.IGNORECASE,
+)
+DRAW_CALL_RE = re.compile(r"\b((?:draw|render)[A-Z][A-Za-z0-9_]*)\s*\(")
 CASE_LABEL_RE = re.compile(r"\bcase\s+([A-Za-z_][A-Za-z0-9_:]*)\s*:(?!:)")
+CALL_PREFIX_TOKEN_RE = re.compile(r"(?:[(!=,&|?:+\-*/.~;{}]|->|\b(?:return|else))$")
+QUALIFIED_PREFIX_RE = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)+$")
 
 
 def _norm_ident(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
-def _ui_family_key(state_name: str) -> str:
-    n = _norm_ident(state_name)
-    for stem in ("winsilver", "wingoldgreen", "win"):
-        if stem in n:
-            return "win"
-    if "fail" in n:
-        return "fail"
-    if "quickmenu" in n or "quickbuild" in n:
-        return "quickmenu"
-    if n in ("menuhelp", "menuabout"):
-        return "docviewer"
-    return n
+def _is_ui_state(entry: dict[str, Any]) -> bool:
+    explicit = entry.get("is_ui")
+    if isinstance(explicit, bool):
+        return explicit
+    name = str(entry.get("name", "")).strip()
+    if not name:
+        return False
+    return NON_UI_STATE_RE.match(_norm_ident(name)) is None
+
+
+PTR_DECL_PREFIX_RE = re.compile(
+    r"^(?:(?:static|inline|extern|virtual|constexpr|consteval|friend|const|volatile)\s+)*"
+    r"[A-Za-z_][A-Za-z0-9_:<>]*\s*(?:const\s*)?[*&]+(?:\s*const)?$"
+)
+
+
+def _is_call_site(line: str, match_start: int) -> bool:
+    prefix = line[:match_start].strip()
+    if not prefix:
+        return True
+    if prefix.endswith("::"):
+        before_qual = QUALIFIED_PREFIX_RE.sub("", prefix).strip()
+        if not before_qual:
+            return True
+        if PTR_DECL_PREFIX_RE.match(before_qual):
+            return False
+        return CALL_PREFIX_TOKEN_RE.search(before_qual) is not None
+    if PTR_DECL_PREFIX_RE.match(prefix):
+        return False
+    return CALL_PREFIX_TOKEN_RE.search(prefix) is not None
 
 
 def check_9_ui_screen_separation(
     manifest: dict[str, Any], cpp_files: list[PreprocessedCppFile], strict: bool
 ) -> CheckResult:
-    """Prevent collapsing unrelated Menu*/Overlay* states into one bare fallback renderer."""
+    """Prevent collapsing unrelated UI states into one bare fallback renderer."""
     res = CheckResult(
         check_id="check_9_ui_screen_separation",
         title="UI Screen & Overlay Renderer Separation",
@@ -1360,14 +1395,16 @@ def check_9_ui_screen_separation(
     if not isinstance(entries, list):
         return res
 
-    ui_entries: list[tuple[str, str]] = []
+    ui_entries: list[tuple[str, str, str]] = []
     for e in entries:
         if not isinstance(e, dict):
             continue
         name = str(e.get("name", "")).strip()
         ce = str(e.get("cpp_enum", "")).strip()
-        if name and ce and UI_STATE_NAME_RE.match(name):
-            ui_entries.append((name, ce))
+        if name and ce and _is_ui_state(e):
+            raw_group = e.get("ui_group")
+            group_key = _norm_ident(str(raw_group)) if is_non_empty_str(raw_group) else _norm_ident(name)
+            ui_entries.append((name, ce, group_key))
 
     if not ui_entries:
         return res
@@ -1378,11 +1415,12 @@ def check_9_ui_screen_separation(
             for nm in dev.get("merged_ui_states") or []:
                 approved_merges.add(_norm_ident(str(nm)))
 
-    enum_to_name = {re.sub(r"\s+", "", ce): nm for nm, ce in ui_entries}
+    enum_to_name = {re.sub(r"\s+", "", ce): nm for nm, ce, _grp in ui_entries}
+    name_to_group = {nm: grp for nm, _ce, grp in ui_entries}
     state_draw_calls: dict[str, set[str]] = {}
 
     for cf in cpp_files:
-        # Walk lines tracking fallthrough `case <enum>:` labels until `break;` / `return;`.
+        # Walk lines tracking fallthrough `case <enum>:` labels until an unconditional `break;` / `return;`.
         active_cases: list[str] = []
         saw_stmt = False
         for idx, line in enumerate(cf.code_lines):
@@ -1405,13 +1443,13 @@ def check_9_ui_screen_separation(
                     saw_stmt = True
                 elif not cases and line.strip() and not line.strip().startswith(("}", "{")):
                     saw_stmt = True
-                if re.search(r"\b(?:break|return)\s*;", line):
+                if re.search(r"\b(?:break|return)\b[^;]*;", line) and not re.search(r"\bif\s*\(|\belse\b", line):
                     active_cases = []
                     saw_stmt = False
 
     fn_to_states: dict[str, list[str]] = {}
     missing_dispatch: list[str] = []
-    for name, ce in ui_entries:
+    for name, ce, _grp in ui_entries:
         calls = state_draw_calls.get(name, set())
         if not calls:
             missing_dispatch.append(f"{name} ({ce})")
@@ -1420,7 +1458,7 @@ def check_9_ui_screen_separation(
         fn_to_states.setdefault(sig, []).append(name)
 
     for miss in missing_dispatch:
-        msg = f"UI state '{miss}' has no dedicated `case` -> `draw*()` dispatch in src/ (merged into default fallback?)."
+        msg = f"UI state '{miss}' has no dedicated `case` -> `draw*()`/`render*()` dispatch in src/ (merged into default fallback?)."
         if strict:
             res.errors.append(msg)
         else:
@@ -1429,12 +1467,13 @@ def check_9_ui_screen_separation(
     for sig, names in sorted(fn_to_states.items()):
         if len(names) < 2:
             continue
-        families = {_ui_family_key(n) for n in names}
+        groups = {name_to_group[n] for n in names}
         unapproved = [n for n in names if _norm_ident(n) not in approved_merges]
-        if len(families) > 1 and len(unapproved) >= 2:
+        if len(groups) > 1 and len(unapproved) >= 2:
             msg = (
                 f"Unrelated UI states {names} share the same renderer [{sig}] "
-                "(give each distinct screen/overlay its own draw function or add user_approved merged_ui_states)."
+                "(give each distinct screen/overlay its own draw/render function, set matching ui_group, "
+                "or add user_approved merged_ui_states)."
             )
             if strict:
                 res.errors.append(msg)
@@ -1473,16 +1512,27 @@ def check_10_runtime_asset_consumption(
         if not isinstance(entry, dict):
             continue
         rp = str(entry.get("raw_path", "")).strip()
-        stem = Path(normalize_rel_path(rp)).stem
+        norm_p = Path(normalize_rel_path(rp))
+        stem = norm_p.stem
+        ext = norm_p.suffix.lstrip(".").lower()
         status = str(entry.get("status", "")).strip()
         if status == "converted_offline" and stem and re.match(r"^[A-Za-z0-9_]+$", stem):
-            bin_path = data_dir / f"{stem}.bin"
-            hdr_inc = re.search(rf'#\s*include\s*"{re.escape(stem)}_bin\.h"', non_host_corpus)
-            if bin_path.is_file() or hdr_inc:
+            candidates: list[str] = []
+            if ext and re.match(r"^[A-Za-z0-9_]+$", ext):
+                candidates.append(f"{stem}_{ext}")
+            if ext in ("", "bin"):
+                candidates.append(stem)
+            matched_bin = next((c for c in candidates if (data_dir / f"{c}.bin").is_file()), None)
+            matched_inc = next(
+                (c for c in candidates if re.search(rf'#\s*include\s*"{re.escape(c)}_bin\.h"', non_host_corpus)),
+                None,
+            )
+            if matched_bin or matched_inc:
                 dead_offline += 1
+                hit = matched_bin or matched_inc
                 msg = (
                     f"Offline-only asset '{rp}' (status=converted_offline) is still embedded in ROM "
-                    f"(data/{stem}.bin={bin_path.is_file()}, include={bool(hdr_inc)})."
+                    f"(data/{hit}.bin={bool(matched_bin)}, include={bool(matched_inc)})."
                 )
                 if strict:
                     res.errors.append(msg)
@@ -1491,26 +1541,18 @@ def check_10_runtime_asset_consumption(
 
         if status == "parsed_at_runtime":
             rt_sym = str(entry.get("runtime_symbol", "")).strip()
-            if not rt_sym and stem == "k0":
-                rt_sym = "keyframe"
             if rt_sym:
                 leaf = rt_sym.split("::")[-1].strip()
                 if leaf and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", leaf):
-                    # Require at least one call site beyond declaration/definition.
                     call_hits = 0
-                    decl_re = re.compile(
-                        rf"\b(?:int\d*_t|uint\d*_t|void|bool|size_t|auto|static|inline)\b[^;\n]*\b{re.escape(leaf)}\s*\("
-                    )
-                    call_re = re.compile(rf"(?:\.|->|::|\s){re.escape(leaf)}\s*\(")
+                    call_re = re.compile(rf"\b{re.escape(leaf)}\s*\(")
                     for cf in cpp_files:
                         for idx, line in enumerate(cf.code_lines):
                             if cf.host_only_mask[idx]:
                                 continue
-                            if not call_re.search(line):
-                                continue
-                            if decl_re.search(line) or re.search(rf"\b[A-Za-z_][A-Za-z0-9_]*\s*::\s*{re.escape(leaf)}\s*\(", line):
-                                continue
-                            call_hits += 1
+                            for m in call_re.finditer(line):
+                                if _is_call_site(line, m.start()):
+                                    call_hits += 1
                     if call_hits == 0:
                         dead_runtime += 1
                         msg = (
@@ -1559,7 +1601,7 @@ def check_11_screenshot_coverage(
         if not isinstance(e, dict):
             continue
         name = str(e.get("name", "")).strip()
-        if not name or not UI_STATE_NAME_RE.match(name):
+        if not name or not _is_ui_state(e):
             continue
         override = str(e.get("screenshot", "")).strip()
         if override:
@@ -1681,7 +1723,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if manifest is not None:
         checks.append(check_2_playable_characters(manifest, cpp_files, strict=args.strict))
-        checks.append(check_3_game_states(manifest, cpp_files))
+        checks.append(check_3_game_states(manifest, cpp_files, strict=args.strict))
         checks.append(check_4_maps(manifest, project_dir, strict=args.strict))
         checks.append(
             check_5_java_class_accounting(

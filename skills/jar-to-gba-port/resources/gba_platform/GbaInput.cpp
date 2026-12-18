@@ -121,14 +121,16 @@ void GbaInput::init(const GbaKeyConfig& cfg) {
 }
 
 void GbaInput::resetAllState() {
-    g_prevBtn.fill(false);
-    g_currBtn.fill(false);
+    // Keep physically held buttons suppressed until released so state transitions never leak edges.
+    for (size_t i = 0; i < kBtnCount; ++i) {
+        const bool held = g_currBtn[i];
+        g_prevBtn[i] = held;
+        g_suppressUntilRelease[i] = held;
+        g_repTimer[i] = held ? g_cfg.repeatDelayFrames : 0;
+    }
     g_repBtn.fill(false);
-    g_repTimer.fill(0);
-    g_suppressUntilRelease.fill(false);
     g_prevJ2me.fill(false);
     g_currJ2me.fill(false);
-    g_lastRaw = RawGbaButtons{};
     g_lastWheelOut = gba_engine::WheelOutput{};
     g_wheel.reset();
     g_events.clear();
@@ -175,6 +177,8 @@ void GbaInput::update(const RawGbaButtons& raw) {
         if (!g_currBtn[i]) {
             g_repTimer[i] = 0;
             g_suppressUntilRelease[i] = false;
+        } else if (g_suppressUntilRelease[i]) {
+            g_repTimer[i] = g_cfg.repeatDelayFrames;
         } else if (!g_prevBtn[i]) {
             g_repBtn[i] = true;
             g_repTimer[i] = g_cfg.repeatDelayFrames;
@@ -191,8 +195,8 @@ void GbaInput::update(const RawGbaButtons& raw) {
 
     // Drive L/R Quick-Wheel state machine
     gba_engine::WheelInputFrame wIn{};
-    wIn.lHeld = raw.l;
-    wIn.rHeld = raw.r;
+    wIn.lHeld = raw.l && !g_suppressUntilRelease[static_cast<size_t>(GbaButton::L)];
+    wIn.rHeld = raw.r && !g_suppressUntilRelease[static_cast<size_t>(GbaButton::R)];
     wIn.upHeld = raw.up;
     wIn.downHeld = raw.down;
     wIn.leftHeld = raw.left;

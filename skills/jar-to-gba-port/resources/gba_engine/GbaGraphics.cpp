@@ -23,6 +23,9 @@ void GbaGraphics::beginFrame(int width, int height) {
     // Destroys last frame's sprite_ptr handles (frees their OAM entries / affine mats); tiles of the same
     // sprite_item + graphics index are cached by Butano and re-used when recreated this frame.
     oamPool_.clear();
+    for (bn::optional<bn::sprite_affine_mat_ptr>& mat : affineMats_) {
+        mat.reset();
+    }
 #endif
 }
 
@@ -158,22 +161,31 @@ bool GbaGraphics::drawSprite(GbaSpriteRef item, int x, int y, int w, int h, int 
         const bn::sprite_shape_size shape = spr.shape_size();
         spr.set_z_order(static_cast<int>(zOrder));
 
-        if (rotationCw != 0 && bn::sprite_affine_mats::available_count() > 0) {
-            // Affine path: flips must live in the affine matrix (OAM flip bits are reused in affine mode).
-            // Butano angles are counter-clockwise, J2ME rotations are clockwise.
-            bn::affine_mat_attributes attributes;
-            attributes.set_rotation_angle(360 - rotationCw);
-            attributes.set_horizontal_flip(hFlip);
-            attributes.set_vertical_flip(vFlip);
-            spr.set_affine_mat(bn::sprite_affine_mat_ptr::create(attributes));
-            // Rotation is about the sprite (shape) center; keep it at the center of the anchor box.
-            // Assumes the image fills its sprite shape (pre-rotate padded art instead).
-            spr.set_position(dx + (boxW / 2) - (gba_limits::kScreenWidth / 2),
-                             dy + (boxH / 2) - (gba_limits::kScreenHeight / 2));
-        } else {
-            if (rotationCw != 0) {
+        bool rotated = false;
+        if (rotationCw != 0) {
+            // decomposeTransform only produces rotationCw in {90, 270} with vFlip == false (4 combos).
+            const size_t matIdx = static_cast<size_t>((rotationCw == 270 ? 1 : 0) | (hFlip ? 2 : 0));
+            if (!affineMats_[matIdx] && bn::sprite_affine_mats::available_count() > 0) {
+                // Affine path: flips must live in the affine matrix (OAM flip bits are reused in affine mode).
+                // Butano angles are counter-clockwise, J2ME rotations are clockwise.
+                bn::affine_mat_attributes attributes;
+                attributes.set_rotation_angle(360 - rotationCw);
+                attributes.set_horizontal_flip(hFlip);
+                attributes.set_vertical_flip(vFlip);
+                affineMats_[matIdx] = bn::sprite_affine_mat_ptr::create(attributes);
+            }
+            if (affineMats_[matIdx]) {
+                spr.set_affine_mat(*affineMats_[matIdx]);
+                // Rotation is about the sprite (shape) center; keep it at the center of the anchor box.
+                // Assumes the image fills its sprite shape (pre-rotate padded art instead).
+                spr.set_position(dx + (boxW / 2) - (gba_limits::kScreenWidth / 2),
+                                 dy + (boxH / 2) - (gba_limits::kScreenHeight / 2));
+                rotated = true;
+            } else {
                 ++droppedAffine_; // out of affine matrices: draw unrotated rather than BN_ERROR
             }
+        }
+        if (!rotated) {
             spr.set_horizontal_flip(hFlip);
             spr.set_vertical_flip(vFlip);
             // The image sits at the top-left of a possibly larger legal shape (e.g. 24x20 in 32x32);

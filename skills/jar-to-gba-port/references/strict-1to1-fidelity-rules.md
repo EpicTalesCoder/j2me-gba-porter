@@ -330,15 +330,18 @@ A GBA port is **NOT COMPLETE** until ALL five proof stages below pass cleanly:
 ```bash
 python3 ./scripts/verify_port_fidelity.py --strict --project-dir <project_dir>
 ```
-Must exit **`0`** across all 8 automated checks:
-1. Manifest schema & metadata integrity
-2. Playable character roster count & C++ `cpp_count_symbol` numeric equality
-3. Game state count, transitions, and `cpp_enum` symbol presence in `src/`
+Must exit **`0`** across all 11 automated checks:
+1. Manifest schema & metadata integrity (including non-empty `formulas_and_mechanics` with `verified_vectors: true` under `--strict`)
+2. Playable character roster count & C++ `cpp_count_symbol` numeric equality (literal definition required under `--strict`)
+3. Game state count, valid transition targets (strict error on unknown targets), and `cpp_enum` symbol presence in `src/`
 4. Map count, parser references, dimensions, and `raw_asset` file existence on disk
 5. 100% decompiled `.java` class accounting (0 silently skipped classes)
-6. 100% binary/map/data asset accounting
-7. Zero banned shortcut markers (`TODO`/`FIXME`/`STUB`/etc.) and zero forbidden GBA heap/RTTI/exception/soft-float patterns in `src/`
+6. 100% raw asset accounting across all files in `raw_assets/` / `demake_assets/` except `META-INF/` and `*.class`
+7. Zero banned shortcut markers (`TODO`/`FIXME`/`STUB`/etc.) and zero forbidden GBA heap/RTTI/exception/soft-float patterns (`new`/`delete`, `malloc`/`free`, `try`/`catch`/`throw`, `typeid`, `dynamic_cast`, `float`/`double`, STL containers) in `src/`
 8. `FIDELITY_REPORT.md` present with **0 unchecked `- [ ]` boxes**
+9. UI screen & overlay renderer separation (`case` -> `draw*()` / `render*()` dispatch; distinct UI states unless grouped via `ui_group` or `user_approved` `merged_ui_states`)
+10. Runtime asset consumption (flags `converted_offline` files still embedded in `data/` and `parsed_at_runtime` `runtime_symbol` accessors with 0 call sites)
+11. Per-state mGBA screenshot coverage in `qa/screenshots/` for every UI state (`is_ui` or non-gameplay/non-init state)
 
 ### `R10.3` Stage 3 — Dual-Target Host C++20 Parity QA (`HOST_QA_TEST`)
 Customize `../resources/qa/test_parity_template.cpp` -> `<project_dir>/qa/test_parity.cpp` and `../resources/qa/test_gba_smoke_template.cpp` -> `<project_dir>/qa/test_gba_smoke.cpp`:

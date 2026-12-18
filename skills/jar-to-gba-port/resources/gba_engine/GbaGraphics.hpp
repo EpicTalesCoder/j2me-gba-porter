@@ -9,6 +9,7 @@
 #include "bn_optional.h"
 #include "bn_regular_bg_item.h"
 #include "bn_regular_bg_ptr.h"
+#include "bn_sprite_affine_mat_ptr.h"
 #include "bn_sprite_item.h"
 #include "bn_sprite_ptr.h"
 #include "bn_vector.h"
@@ -126,6 +127,7 @@ private:
 #if defined(GBA_TARGET)
     bn::vector<bn::sprite_ptr, kMaxOamSprites> oamPool_;
     bn::optional<bn::regular_bg_ptr> bgLayers_[kMaxBgLayers];
+    bn::optional<bn::sprite_affine_mat_ptr> affineMats_[4];
 #endif
 };
 
