@@ -1351,8 +1351,7 @@ NON_UI_STATE_RE = re.compile(
 )
 DRAW_CALL_RE = re.compile(r"\b((?:draw|render)[A-Z][A-Za-z0-9_]*)\s*\(")
 CASE_LABEL_RE = re.compile(r"\bcase\s+([A-Za-z_][A-Za-z0-9_:]*)\s*:(?!:)")
-CALL_PREFIX_TOKEN_RE = re.compile(r"(?:[(!=,&|?:+\-*/.~;{})[%<^]|->|\b(?:return|else))$")
-GT_EXPR_SPLIT_RE = re.compile(r"(?:\b(?:return|else|case|co_return)\b|&&|\|\||(?<!:):(?!:)|[({;?=!]|\<<)")
+CALL_PREFIX_TOKEN_RE = re.compile(r"(?:[(!=,&|?:+\-*/.~;{})[%<^]|->|\b(?:return|else|co_return))$")
 EXPR_CONT_END_RE = re.compile(r"(?:[=,+(\[<%^&|*\-/?]|\b(?:return|else|co_return))$")
 QUALIFIED_PREFIX_RE = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)+$")
 
@@ -1371,7 +1370,7 @@ def _is_ui_state(entry: dict[str, Any]) -> bool:
     return NON_UI_STATE_RE.match(_norm_ident(name)) is None
 
 
-PTR_DECL_PREFIX_RE = re.compile(
+_DECL_HEADER_PREFIX = (
     r"^(?:\[\[[^\]]*\]\]\s*)*"
     r"(?:template\s*<[^;{}]*>\s*)?"
     r"(?!\s*(?:return|else|case|co_return|throw|delete|new)\b)"
@@ -1379,13 +1378,40 @@ PTR_DECL_PREFIX_RE = re.compile(
     r"unsigned|signed|short|long|struct|class|enum|typename)\s+)*"
     r"(?:::\s*)?[A-Za-z_][A-Za-z0-9_:]*\s*(?:<[^;=()]*(?:\([^;=()]*\)[^;=()]*)*>)?"
     r"(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^;=()]*(?:\([^;=()]*\)[^;=()]*)*>)?)*"
-    r"(?:\s+(?:const|volatile|unsigned|signed|short|long|int|char))*"
+)
+PTR_DECL_PREFIX_RE = re.compile(
+    _DECL_HEADER_PREFIX
+    + r"(?:\s+(?:const|volatile|unsigned|signed|short|long|int|char))*"
     r"(?:\s*[*&]+(?:\s*(?:const|volatile)\b)*)+$"
 )
+TEMPLATE_PREFIX_RE = re.compile(_DECL_HEADER_PREFIX + r"\s*$")
 TRAILING_ATTR_RE = re.compile(r"(?:\s*\[\[[^\]]*\]\])+$")
 DEFAULT_LABEL_RE = re.compile(r"\bdefault\s*:(?!:)")
-IF_OPEN_RE = re.compile(r"\bif\s*\(")
-UNBRACED_COND_END_RE = re.compile(r"(?:\bif\s*\([^;{}]*\)|\belse)\s*$")
+IF_OPEN_RE = re.compile(r"\bif(?:\s+constexpr)?\s*\(")
+ELSE_END_RE = re.compile(r"\belse\s*$")
+
+
+def _is_template_return_prefix(target: str) -> bool:
+    angle = 0
+    paren = 0
+    i = len(target) - 1
+    while i >= 0:
+        ch = target[i]
+        if ch == ")":
+            paren += 1
+        elif ch == "(":
+            paren -= 1
+            if paren < 0:
+                return False
+        elif paren == 0:
+            if ch == ">":
+                angle += 1
+            elif ch == "<":
+                angle -= 1
+                if angle == 0:
+                    return TEMPLATE_PREFIX_RE.match(target[:i].strip()) is not None
+        i -= 1
+    return False
 
 
 def _is_call_site(line: str, match_start: int, prev_expr_cont: bool = False) -> bool:
@@ -1403,8 +1429,7 @@ def _is_call_site(line: str, match_start: int, prev_expr_cont: bool = False) -> 
     if CALL_PREFIX_TOKEN_RE.search(target) is not None:
         return True
     if target.endswith(">"):
-        seg = GT_EXPR_SPLIT_RE.split(target)[-1]
-        return seg.count("<") < seg.count(">")
+        return not _is_template_return_prefix(target)
     return False
 
 
@@ -1493,7 +1518,12 @@ def check_9_ui_screen_separation(
                 elif not case_matches and stripped_line and not stripped_line.startswith(("}", "{")):
                     saw_stmt = True
                 was_in_if_cond = if_paren_depth > 0
-                is_cond_guarded = was_in_if_cond or pending_unbraced_cond or bool(re.search(r"\bif\s*\(|\belse\b", line))
+                is_cond_guarded = (
+                    was_in_if_cond
+                    or pending_unbraced_cond
+                    or IF_OPEN_RE.search(line) is not None
+                    or re.search(r"\belse\b", line) is not None
+                )
                 exited_case = case_brace_depth < case_body_depth
                 top_level_exit = (
                     case_brace_depth == case_body_depth
@@ -1523,9 +1553,9 @@ def check_9_ui_screen_separation(
                                 if_paren_depth = bal
                                 pending_unbraced_cond = False
                             else:
-                                pending_unbraced_cond = UNBRACED_COND_END_RE.search(cond_line) is not None
+                                pending_unbraced_cond = cond_line.endswith(")") or ELSE_END_RE.search(cond_line) is not None
                         else:
-                            pending_unbraced_cond = UNBRACED_COND_END_RE.search(cond_line) is not None
+                            pending_unbraced_cond = ELSE_END_RE.search(cond_line) is not None
 
     fn_to_states: dict[str, list[str]] = {}
     missing_dispatch: list[str] = []

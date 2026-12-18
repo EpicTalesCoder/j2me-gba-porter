@@ -343,6 +343,9 @@ void step(GameState s, int sub) {
                 "if (ok) [[likely]]\n                return;\n            drawMenu();",
                 "if (!ok &&\n                ready) [[unlikely]]\n                return;\n            drawMenu();",
                 "if (ok)\n                [[likely]]\n                return;\n            drawMenu();",
+                "if (int x = 1; x > 0)\n                return;\n            drawMenu();",
+                "if constexpr (true)\n                return;\n            drawMenu();",
+                "if constexpr (true) return;\n            drawMenu();",
             ):
                 src_attr = src.replace("if (!ok) return;\n            drawMenu();", attr_guard)
                 (root / "src" / "game.cpp").write_text(src_attr, encoding="utf-8")
@@ -428,22 +431,38 @@ void step(GameState s, int sub) {
             self.assertIn("include=True", inc_joined)
             self.assertNotIn("maps/bg.png", inc_joined)
 
-            # Calls after <, [, %, ^, >, >>, and C++20 attributes count as real calls; declarations do not.
-            self.assertTrue(vpf._is_call_site("for (int i = 0; i < keyframe(); ++i) {", len("for (int i = 0; i < ")))
-            self.assertTrue(vpf._is_call_site("return data[keyframe()];", len("return data[")))
-            self.assertTrue(vpf._is_call_site("return a % keyframe();", len("return a % ")))
-            self.assertTrue(vpf._is_call_site("return a ^ keyframe();", len("return a ^ ")))
-            self.assertTrue(vpf._is_call_site("if (x > keyframe())", len("if (x > ")))
-            self.assertTrue(vpf._is_call_site("return a < b && c > keyframe();", len("return a < b && c > ")))
-            self.assertTrue(vpf._is_call_site("return a << 1 > keyframe();", len("return a << 1 > ")))
-            self.assertTrue(vpf._is_call_site("return x >> keyframe();", len("return x >> ")))
-            self.assertFalse(vpf._is_call_site("bn::span<const uint8_t> keyframe();", len("bn::span<const uint8_t> ")))
-            self.assertFalse(vpf._is_call_site("std::vector<std::pair<int, int>> keyframe();", len("std::vector<std::pair<int, int>> ")))
-            self.assertTrue(vpf._is_call_site("[[likely]] return x * keyframe();", len("[[likely]] return x * ")))
-            self.assertTrue(vpf._is_call_site("[[likely]] keyframe();", len("[[likely]] ")))
-            self.assertTrue(vpf._is_call_site("if (ok) [[likely]] keyframe();", len("if (ok) [[likely]] ")))
-            self.assertTrue(vpf._is_call_site("if (ok) [[unlikely]] Loader::keyframe();", len("if (ok) [[unlikely]] Loader::")))
-            self.assertFalse(vpf._is_call_site("[[nodiscard]] int keyframe();", len("[[nodiscard]] int ")))
+            # Calls after <, [, %, ^, >, >>, co_return, comparisons, and attributes vs template decls.
+            for call_line, col in (
+                ("for (int i = 0; i < keyframe(); ++i) {", "for (int i = 0; i < "),
+                ("return data[keyframe()];", "return data["),
+                ("return a % keyframe();", "return a % "),
+                ("return a ^ keyframe();", "return a ^ "),
+                ("co_return keyframe();", "co_return "),
+                ("if (x > keyframe())", "if (x > "),
+                ("if ((a < b) > keyframe())", "if ((a < b) > "),
+                ("if (a < b & c > keyframe())", "if (a < b & c > "),
+                ("if (a < b | c > keyframe())", "if (a < b | c > "),
+                ("if (a < b ^ c > keyframe())", "if (a < b ^ c > "),
+                ("foo(a < b, c > keyframe());", "foo(a < b, c > "),
+                ("return a < b && c > keyframe();", "return a < b && c > "),
+                ("return a << 1 > keyframe();", "return a << 1 > "),
+                ("return x >> keyframe();", "return x >> "),
+                ("[[likely]] return x * keyframe();", "[[likely]] return x * "),
+                ("[[likely]] keyframe();", "[[likely]] "),
+                ("if (ok) [[likely]] keyframe();", "if (ok) [[likely]] "),
+                ("if (ok) [[unlikely]] Loader::keyframe();", "if (ok) [[unlikely]] Loader::"),
+            ):
+                self.assertTrue(vpf._is_call_site(call_line, len(col)), call_line)
+            for decl_line, col in (
+                ("bn::span<const uint8_t> keyframe();", "bn::span<const uint8_t> "),
+                ("std::vector<std::pair<int, int>> keyframe();", "std::vector<std::pair<int, int>> "),
+                ("std::function<void(int)> keyframe();", "std::function<void(int)> "),
+                ("Foo<int&&> keyframe();", "Foo<int&&> "),
+                ("Foo<sizeof(int) == 4> keyframe();", "Foo<sizeof(int) == 4> "),
+                ("template<typename T, bool B = (sizeof(T) > 4)> Foo<T> keyframe();", "template<typename T, bool B = (sizeof(T) > 4)> Foo<T> "),
+                ("[[nodiscard]] int keyframe();", "[[nodiscard]] int "),
+            ):
+                self.assertFalse(vpf._is_call_site(decl_line, len(col)), decl_line)
 
             # Declaration-only loadMap with no call site MUST fail.
             (root / "src" / "game.cpp").write_text("bool loadMap(int id);\n", encoding="utf-8")
@@ -470,6 +489,18 @@ class AssetAndFontToolTests(unittest.TestCase):
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
             self.assertEqual(meta["height"], 8)
             self.assertEqual((cw, ch), (8, 24))
+
+            # auto classification must inspect scaled dimensions, not original dimensions.
+            icon_80 = Image.new("RGBA", (80, 80), (255, 0, 0, 255))
+            _, _, kind_down, _ = prep.convert_image_to_gba(
+                icon_80, t / "down.bmp", t / "down.json", asset_type="auto", bpp=4, scale=0.5, crop_max=None, frame=None, dither=False
+            )
+            self.assertEqual(kind_down, "sprite")
+            spr_48 = Image.new("RGBA", (48, 48), (0, 255, 0, 255))
+            _, _, kind_up, _ = prep.convert_image_to_gba(
+                spr_48, t / "up.bmp", t / "up.json", asset_type="auto", bpp=4, scale=1.5, crop_max=None, frame=None, dither=False
+            )
+            self.assertEqual(kind_up, "regular_bg")
 
     def test_wav_python_strips_metadata_and_prefers_external(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

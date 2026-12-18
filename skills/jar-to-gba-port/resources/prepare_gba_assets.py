@@ -486,12 +486,6 @@ def convert_image_to_gba(
     rgba = img.convert("RGBA")
     w, h = rgba.size
 
-    auto_classified = asset_type == "auto" and frame is None
-    if frame is not None:
-        asset_type = "sprite"
-    elif asset_type == "auto":
-        asset_type = classify_asset_type(w, h, "auto")
-
     orig_frames: Optional[list["Image.Image"]] = None
     if scale is not None and abs(scale - 1.0) > 1e-9:
         if frame is not None:
@@ -519,6 +513,12 @@ def convert_image_to_gba(
             nh = max(1, int(round(h * scale)))
             rgba = rgba.resize((nw, nh), Image.Resampling.NEAREST)
             w, h = rgba.size
+
+    auto_classified = asset_type == "auto" and frame is None
+    if frame is not None:
+        asset_type = "sprite"
+    elif asset_type == "auto":
+        asset_type = classify_asset_type(w, h, "auto")
 
     if asset_type == "regular_bg" and crop_max is not None and (w > crop_max[0] or h > crop_max[1]):
         rgba = rgba.crop((0, 0, min(w, crop_max[0]), min(h, crop_max[1])))
