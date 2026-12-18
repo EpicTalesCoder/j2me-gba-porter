@@ -334,6 +334,21 @@ void step(GameState s, int sub) {
             c9_wrapped = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
             self.assertEqual(c9_wrapped.errors, [], c9_wrapped.errors)
 
+            # [[likely]] / [[unlikely]] before a next-line unbraced return must keep the case alive.
+            for attr_guard in (
+                "if (ok) [[likely]]\n                return;\n            drawMenu();",
+                "if (!ok &&\n                ready) [[unlikely]]\n                return;\n            drawMenu();",
+            ):
+                src_attr = src.replace("if (!ok) return;\n            drawMenu();", attr_guard)
+                (root / "src" / "game.cpp").write_text(src_attr, encoding="utf-8")
+                c9_attr = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+                self.assertEqual(c9_attr.errors, [], attr_guard)
+
+            # Explicit screenshot: null must fall back to auto-matching instead of looking for 'None'.
+            m["game_states"]["entries"][0]["screenshot"] = None
+            c11_null = vpf.check_11_screenshot_coverage(m, root, strict=True)
+            self.assertEqual(c11_null.stats["missing_ui_screenshots"], ["LevelCleared"])
+
             # Explicit screenshot override must reject empty PNGs, non-PNG files, and traversal paths.
             shot_dir = root / "qa" / "screenshots"
             (shot_dir / "empty.png").write_bytes(b"")
@@ -353,6 +368,7 @@ void step(GameState s, int sub) {
                 {"raw_path": "maps/bg.png", "kind": "bg", "status": "converted_offline", "consumer": "graphics/bg"},
                 {"raw_path": "data/p.bin", "kind": "data", "status": "converted_offline", "consumer": "graphics/p"},
                 {"raw_path": "data/k0", "kind": "data", "status": "parsed_at_runtime", "consumer": "k", "runtime_symbol": "keyframe"},
+                {"raw_path": "data/null_sym.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "n", "runtime_symbol": None},
             ])
             # data/bg.bin must NOT collide with converted_offline maps/bg.png; data/p.bin MUST flag.
             src = (
@@ -381,6 +397,17 @@ void step(GameState s, int sub) {
             self.assertIn("data/p.bin", joined)
             self.assertNotIn("loadMap", joined)
             self.assertIn("keyframe", joined)
+            self.assertNotIn("None()", joined)
+
+            # Wrapped multiplication continuation line MUST count as a real call site.
+            (root / "src" / "game.cpp").write_text(
+                "int f(int base, int stride) { return base +\n    stride * keyframe(); }\nvoid c() { loadMap(0); }\n",
+                encoding="utf-8",
+            )
+            c10_wrap = vpf.check_10_runtime_asset_consumption(m, root, vpf.collect_cpp_files(root), strict=True)
+            wrap_joined = "\n".join(c10_wrap.errors)
+            self.assertNotIn("keyframe", wrap_joined)
+            self.assertNotIn("loadMap", wrap_joined)
 
             # Active #include "p_bin.h" must fail without data/p.bin; commented-out include must pass.
             (root / "data" / "p.bin").unlink()
@@ -394,7 +421,12 @@ void step(GameState s, int sub) {
             self.assertIn("include=True", inc_joined)
             self.assertNotIn("maps/bg.png", inc_joined)
 
-            # C++20 attribute-annotated call sites must count as real calls; [[nodiscard]] decl must not.
+            # Calls after <, [, %, ^, and C++20 attributes count as real calls; declarations do not.
+            self.assertTrue(vpf._is_call_site("for (int i = 0; i < keyframe(); ++i) {", len("for (int i = 0; i < ")))
+            self.assertTrue(vpf._is_call_site("return data[keyframe()];", len("return data[")))
+            self.assertTrue(vpf._is_call_site("return a % keyframe();", len("return a % ")))
+            self.assertTrue(vpf._is_call_site("return a ^ keyframe();", len("return a ^ ")))
+            self.assertFalse(vpf._is_call_site("bn::span<const uint8_t> keyframe();", len("bn::span<const uint8_t> ")))
             self.assertTrue(vpf._is_call_site("[[likely]] return x * keyframe();", len("[[likely]] return x * ")))
             self.assertTrue(vpf._is_call_site("[[likely]] keyframe();", len("[[likely]] ")))
             self.assertTrue(vpf._is_call_site("if (ok) [[likely]] keyframe();", len("if (ok) [[likely]] ")))

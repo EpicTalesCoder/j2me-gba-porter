@@ -577,6 +577,17 @@ inline void verifyInputAndQuickWheel(QaRunner& qa) {
     GBA_QA_CHECK(qa, !GbaInput::isJ2meKeyHeld(gba_engine::J2ME_KEY_FIRE));
     GBA_QA_CHECK(qa, !GbaInput::isJ2meKeyHeld(gba_engine::J2ME_KEY_RIGHT));
 
+    // Releasing L while keeping RIGHT held, then pressing+releasing L must not emit Radial8 East
+    RawGbaButtons holdRight{};
+    holdRight.right = true;
+    GbaInput::update(holdRight);
+    RawGbaButtons holdRightAndL{};
+    holdRightAndL.right = true;
+    holdRightAndL.l = true;
+    GbaInput::update(holdRightAndL);
+    GbaInput::update(holdRight);
+    GBA_QA_CHECK(qa, GbaInput::queuedEventCount() == 0);
+
     // Releasing then re-pressing A must emit a clean new press
     GbaInput::update(RawGbaButtons{});
     RawGbaButtons pressA{};

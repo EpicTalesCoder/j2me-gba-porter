@@ -199,10 +199,10 @@ void GbaInput::update(const RawGbaButtons& raw) {
     gba_engine::WheelInputFrame wIn{};
     wIn.lHeld = raw.l && !g_suppressUntilRelease[static_cast<size_t>(GbaButton::L)];
     wIn.rHeld = raw.r && !g_suppressUntilRelease[static_cast<size_t>(GbaButton::R)];
-    wIn.upHeld = raw.up;
-    wIn.downHeld = raw.down;
-    wIn.leftHeld = raw.left;
-    wIn.rightHeld = raw.right;
+    wIn.upHeld = raw.up && !g_suppressUntilRelease[static_cast<size_t>(GbaButton::UP)];
+    wIn.downHeld = raw.down && !g_suppressUntilRelease[static_cast<size_t>(GbaButton::DOWN)];
+    wIn.leftHeld = raw.left && !g_suppressUntilRelease[static_cast<size_t>(GbaButton::LEFT)];
+    wIn.rightHeld = raw.right && !g_suppressUntilRelease[static_cast<size_t>(GbaButton::RIGHT)];
     wIn.upStep = g_repBtn[static_cast<size_t>(GbaButton::UP)];
     wIn.downStep = g_repBtn[static_cast<size_t>(GbaButton::DOWN)];
     wIn.leftStep = g_repBtn[static_cast<size_t>(GbaButton::LEFT)];

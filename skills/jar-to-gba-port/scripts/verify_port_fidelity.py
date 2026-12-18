@@ -1341,7 +1341,8 @@ NON_UI_STATE_RE = re.compile(
 )
 DRAW_CALL_RE = re.compile(r"\b((?:draw|render)[A-Z][A-Za-z0-9_]*)\s*\(")
 CASE_LABEL_RE = re.compile(r"\bcase\s+([A-Za-z_][A-Za-z0-9_:]*)\s*:(?!:)")
-CALL_PREFIX_TOKEN_RE = re.compile(r"(?:[(!=,&|?:+\-*/.~;{})]|->|\b(?:return|else))$")
+CALL_PREFIX_TOKEN_RE = re.compile(r"(?:[(!=,&|?:+\-*/.~;{})[%<^]|->|\b(?:return|else))$")
+EXPR_CONT_END_RE = re.compile(r"[=,+(\[<%^&|*\-/?]$")
 QUALIFIED_PREFIX_RE = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)+$")
 
 
@@ -1375,14 +1376,14 @@ IF_OPEN_RE = re.compile(r"\bif\s*\(")
 UNBRACED_COND_END_RE = re.compile(r"(?:\bif\s*\([^;{}]*\)|\belse)\s*$")
 
 
-def _is_call_site(line: str, match_start: int) -> bool:
+def _is_call_site(line: str, match_start: int, prev_expr_cont: bool = False) -> bool:
     prefix = line[:match_start].strip()
     if not prefix:
         return True
     target = QUALIFIED_PREFIX_RE.sub("", prefix).strip() if prefix.endswith("::") else prefix
     if not target:
         return True
-    if PTR_DECL_PREFIX_RE.match(target):
+    if not prev_expr_cont and PTR_DECL_PREFIX_RE.match(target):
         return False
     target = TRAILING_ATTR_RE.sub("", target).strip()
     if not target:
@@ -1490,11 +1491,12 @@ def check_9_ui_screen_separation(
                     pending_unbraced_cond = False
                     if_paren_depth = 0
                 elif stripped_line:
+                    cond_line = TRAILING_ATTR_RE.sub("", stripped_line).strip()
                     if was_in_if_cond:
                         if_paren_depth += stripped_line.count("(") - stripped_line.count(")")
                         if if_paren_depth <= 0:
                             if_paren_depth = 0
-                            pending_unbraced_cond = stripped_line.endswith(")")
+                            pending_unbraced_cond = cond_line.endswith(")")
                     else:
                         if_matches = list(IF_OPEN_RE.finditer(stripped_line))
                         if if_matches:
@@ -1504,9 +1506,9 @@ def check_9_ui_screen_separation(
                                 if_paren_depth = bal
                                 pending_unbraced_cond = False
                             else:
-                                pending_unbraced_cond = UNBRACED_COND_END_RE.search(stripped_line) is not None
+                                pending_unbraced_cond = UNBRACED_COND_END_RE.search(cond_line) is not None
                         else:
-                            pending_unbraced_cond = UNBRACED_COND_END_RE.search(stripped_line) is not None
+                            pending_unbraced_cond = UNBRACED_COND_END_RE.search(cond_line) is not None
 
     fn_to_states: dict[str, list[str]] = {}
     missing_dispatch: list[str] = []
@@ -1605,19 +1607,24 @@ def check_10_runtime_asset_consumption(
                     res.warnings.append(msg)
 
         if status == "parsed_at_runtime":
-            rt_sym = str(entry.get("runtime_symbol", "")).strip()
+            raw_sym = entry.get("runtime_symbol")
+            rt_sym = raw_sym.strip() if is_non_empty_str(raw_sym) else ""
             if rt_sym:
                 leaf = rt_sym.split("::")[-1].strip()
                 if leaf and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", leaf):
                     call_hits = 0
                     call_re = re.compile(rf"\b{re.escape(leaf)}\s*\(")
                     for cf in cpp_files:
+                        prev_expr_cont = False
                         for idx, line in enumerate(cf.code_lines):
                             if cf.host_only_mask[idx]:
                                 continue
                             for m in call_re.finditer(line):
-                                if _is_call_site(line, m.start()):
+                                if _is_call_site(line, m.start(), prev_expr_cont=prev_expr_cont):
                                     call_hits += 1
+                            stripped = line.strip()
+                            if stripped:
+                                prev_expr_cont = EXPR_CONT_END_RE.search(stripped) is not None
                     if call_hits == 0:
                         dead_runtime += 1
                         msg = (
@@ -1668,7 +1675,8 @@ def check_11_screenshot_coverage(
         name = str(e.get("name", "")).strip()
         if not name or not _is_ui_state(e):
             continue
-        override = str(e.get("screenshot", "")).strip()
+        raw_override = e.get("screenshot")
+        override = raw_override.strip() if is_non_empty_str(raw_override) else ""
         if override:
             shot_root = shot_dir.resolve()
             cand = (shot_dir / override).resolve()
