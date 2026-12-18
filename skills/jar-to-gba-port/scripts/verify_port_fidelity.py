@@ -1360,13 +1360,16 @@ def _is_ui_state(entry: dict[str, Any]) -> bool:
 
 
 PTR_DECL_PREFIX_RE = re.compile(
-    r"^(?!\s*(?:return|else|case|co_return|throw|delete|new)\b)"
+    r"^(?:\[\[[^\]]*\]\]\s*)*"
+    r"(?!\s*(?:return|else|case|co_return|throw|delete|new)\b)"
     r"(?:(?:static|inline|extern|virtual|constexpr|consteval|friend|const|volatile|"
     r"unsigned|signed|short|long|struct|class|enum|typename)\s+)*"
-    r"[A-Za-z_][A-Za-z0-9_:]*\s*(?:<[^;=()]*>)?(?:\s+(?:const|volatile|unsigned|signed|short|long|int|char))*"
+    r"[A-Za-z_][A-Za-z0-9_:]*\s*(?:<[^;=()]*>)?(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^;=()]*>)?)*"
+    r"(?:\s+(?:const|volatile|unsigned|signed|short|long|int|char))*"
     r"(?:\s*[*&]+(?:\s*(?:const|volatile)\b)*)+$"
 )
 DEFAULT_LABEL_RE = re.compile(r"\bdefault\s*:(?!:)")
+UNBRACED_COND_END_RE = re.compile(r"(?:\bif\s*\([^;{}]*\)|\belse)\s*$")
 
 
 def _is_call_site(line: str, match_start: int) -> bool:
@@ -1429,16 +1432,19 @@ def check_9_ui_screen_separation(
         saw_stmt = False
         case_brace_depth = 0
         case_body_depth = 0
+        pending_unbraced_cond = False
         for idx, line in enumerate(cf.code_lines):
             if cf.host_only_mask[idx]:
                 continue
+            at_case_top = not active_cases or case_brace_depth <= case_body_depth
             case_matches = list(CASE_LABEL_RE.finditer(line))
-            if case_matches:
+            if case_matches and at_case_top:
                 if saw_stmt:
                     active_cases = []
                     saw_stmt = False
                     case_brace_depth = 0
                     case_body_depth = 0
+                    pending_unbraced_cond = False
                 for m in case_matches:
                     norm_c = re.sub(r"\s+", "", m.group(1))
                     if norm_c in enum_to_name:
@@ -1446,32 +1452,38 @@ def check_9_ui_screen_separation(
                 after_case = line[case_matches[-1].end() :]
                 case_body_depth = 1 if after_case.lstrip().startswith("{") else 0
                 case_brace_depth = after_case.count("{") - after_case.count("}")
-            elif DEFAULT_LABEL_RE.search(line) and active_cases and saw_stmt:
+            elif at_case_top and DEFAULT_LABEL_RE.search(line) and active_cases and saw_stmt:
                 active_cases = []
                 saw_stmt = False
                 case_brace_depth = 0
                 case_body_depth = 0
+                pending_unbraced_cond = False
             elif active_cases:
                 case_brace_depth += line.count("{") - line.count("}")
             if active_cases:
+                stripped_line = line.strip()
                 calls = DRAW_CALL_RE.findall(line)
                 if calls:
                     for st in active_cases:
                         state_draw_calls.setdefault(st, set()).update(calls)
                     saw_stmt = True
-                elif not case_matches and line.strip() and not line.strip().startswith(("}", "{")):
+                elif not case_matches and stripped_line and not stripped_line.startswith(("}", "{")):
                     saw_stmt = True
+                is_cond_guarded = pending_unbraced_cond or bool(re.search(r"\bif\s*\(|\belse\b", line))
                 exited_case = case_brace_depth < case_body_depth
                 top_level_exit = (
                     case_brace_depth == case_body_depth
                     and re.search(r"\b(?:break|return)\b[^;]*;", line)
-                    and not re.search(r"\bif\s*\(|\belse\b", line)
+                    and not is_cond_guarded
                 )
                 if exited_case or top_level_exit:
                     active_cases = []
                     saw_stmt = False
                     case_brace_depth = 0
                     case_body_depth = 0
+                    pending_unbraced_cond = False
+                elif stripped_line:
+                    pending_unbraced_cond = UNBRACED_COND_END_RE.search(stripped_line) is not None
 
     fn_to_states: dict[str, list[str]] = {}
     missing_dispatch: list[str] = []

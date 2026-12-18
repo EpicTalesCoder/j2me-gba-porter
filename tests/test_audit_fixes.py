@@ -288,6 +288,43 @@ void step(GameState s) {
             c9_allman = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
             self.assertTrue(any("drawMenu" in e for e in c9_allman.errors), c9_allman.errors)
 
+            # Nested switch (with inner default:/case) inside a UI case must not reset the outer case.
+            src_nested = """
+inline constexpr int kPlayableCharacterCount = 2;
+void step(GameState s, int sub) {
+    switch (s) {
+        case GameState::MainMenu:
+            switch (sub) {
+                case 0:
+                    drawSub();
+                    break;
+                default:
+                    drawOther();
+                    break;
+            }
+            drawMenu();
+            break;
+        case GameState::LevelCleared:
+            renderCleared();
+            break;
+        default:
+            break;
+    }
+}
+"""
+            (root / "src" / "game.cpp").write_text(src_nested, encoding="utf-8")
+            c9_nested = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(c9_nested.errors, [], c9_nested.errors)
+
+            # Two-line unbraced early-return guard must not drop the following draw/render call.
+            src_unbraced = src.replace(
+                "if (!ok) return;\n            drawMenu();",
+                "if (!ok)\n                return;\n            drawMenu();",
+            )
+            (root / "src" / "game.cpp").write_text(src_unbraced, encoding="utf-8")
+            c9_unbraced = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(c9_unbraced.errors, [], c9_unbraced.errors)
+
             # Explicit screenshot override must reject empty PNGs, non-PNG files, and traversal paths.
             shot_dir = root / "qa" / "screenshots"
             (shot_dir / "empty.png").write_bytes(b"")
@@ -318,6 +355,10 @@ void step(GameState s) {
                 "const char* const* Loader::keyframe();\n"
                 "struct Data* const* keyframe();\n"
                 "ns::Type<A, B>* const& keyframe();\n"
+                "[[nodiscard]] const char* keyframe();\n"
+                "bn::span<const uint8_t>::iterator* keyframe();\n"
+                "const Outer<int>::Inner* keyframe();\n"
+                "typename Foo<T>::Bar* keyframe();\n"
                 "const std::pair<int, int>* Loader::keyframe();\n"
             )
             _write_project(root, m, {"game.cpp": src}, data_files={"bg.bin": b"\x00", "p.bin": b"\x00"})
@@ -328,6 +369,9 @@ void step(GameState s) {
             self.assertIn("data/p.bin", joined)
             self.assertNotIn("loadMap", joined)
             self.assertIn("keyframe", joined)
+
+            # [[likely]] return x * keyframe(); IS a real call site.
+            self.assertTrue(vpf._is_call_site("[[likely]] return x * keyframe();", len("[[likely]] return x * ")))
 
             # Declaration-only loadMap with no call site MUST fail.
             (root / "src" / "game.cpp").write_text("bool loadMap(int id);\n", encoding="utf-8")
