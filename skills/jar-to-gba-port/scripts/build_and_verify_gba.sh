@@ -301,10 +301,16 @@ run_host_tests() {
     fi
 
     local support_srcs=()
-    local dir s
+    local seen_srcs=$'\n'
+    local dir s real_s
     for dir in src/platform src/engine src/gba_platform src/gba_engine gba_platform gba_engine; do
         if [ -d "$dir" ]; then
             while IFS= read -r s; do
+                real_s="$(cd "$(dirname "$s")" && pwd -P)/$(basename "$s")"
+                case "$seen_srcs" in
+                    *$'\n'"$real_s"$'\n'*) continue ;;
+                esac
+                seen_srcs="${seen_srcs}${real_s}"$'\n'
                 support_srcs+=("$s")
             done < <(find "$dir" -maxdepth 2 -type f -name "*.cpp" ! -name "main.cpp" | sort)
         fi
@@ -314,6 +320,11 @@ run_host_tests() {
             echo "[ERROR] --support file not found: $s" >&2
             return 1
         fi
+        real_s="$(cd "$(dirname "$s")" && pwd -P)/$(basename "$s")"
+        case "$seen_srcs" in
+            *$'\n'"$real_s"$'\n'*) continue ;;
+        esac
+        seen_srcs="${seen_srcs}${real_s}"$'\n'
         support_srcs+=("$s")
     done
 
@@ -761,7 +772,15 @@ if ! tc_run "make -j$JOBS" 2>&1 | tee "$BUILD_LOG"; then
 fi
 
 # Zero-warning gate for project code (warnings inside the Butano library itself are ignored).
-PROJECT_WARNINGS="$(grep -E ':[0-9]+:([0-9]+:)? warning:' "$BUILD_LOG" | grep -v -F "$BUTANO_ROOT/" | sort -u || true)"
+LIBBUTANO_RAW="$(makefile_var LIBBUTANO)"
+BUTANO_FILTER_ARGS=(-F -e "$BUTANO_ROOT/")
+if [ -n "${BUTANO:-}" ] && [ "${BUTANO%/}" != "$BUTANO_ROOT" ]; then
+    BUTANO_FILTER_ARGS+=(-e "${BUTANO%/}/")
+fi
+if [ -n "$LIBBUTANO_RAW" ] && [[ "$LIBBUTANO_RAW" != *'$('* ]]; then
+    BUTANO_FILTER_ARGS+=(-e "${LIBBUTANO_RAW%/}/")
+fi
+PROJECT_WARNINGS="$(grep -E ':[0-9]+:([0-9]+:)? warning:' "$BUILD_LOG" | grep -v "${BUTANO_FILTER_ARGS[@]}" | sort -u || true)"
 if [ -n "$PROJECT_WARNINGS" ]; then
     echo "$PROJECT_WARNINGS" >&2
     if [ "$ALLOW_WARNINGS" -eq 1 ]; then

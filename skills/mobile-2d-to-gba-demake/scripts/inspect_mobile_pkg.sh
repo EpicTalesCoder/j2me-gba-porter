@@ -191,6 +191,8 @@ parse_row() {
 }
 ' | head -n 64)"
 
+NESTED_LIST_FILE="$WORK_DIR/nested_names.txt"
+: > "$NESTED_LIST_FILE"
 if [[ -n "$NESTED_ENTRIES" ]]; then
   n=0
   while IFS= read -r entry; do
@@ -204,6 +206,7 @@ if [[ -n "$NESTED_ENTRIES" ]]; then
         UNZIP_LIST="$UNZIP_LIST
 $inner_list"
         NESTED_NOTE="${NESTED_NOTE}${NESTED_NOTE:+, }$entry"
+        printf '%s\n' "$entry" >> "$NESTED_LIST_FILE"
       fi
     fi
     rm -f "$inner"
@@ -213,8 +216,12 @@ EOF_NESTED
 fi
 
 # Single awk pass: signatures, asset classes, engine and verdict.
-REPORT="$(printf '%s\n' "$UNZIP_LIST" | awk -v pkg_type="$PKG_TYPE" -v nested_note="$NESTED_NOTE" "$AWK_PARSE"'
+REPORT="$(printf '%s\n' "$UNZIP_LIST" | awk -v pkg_type="$PKG_TYPE" -v nested_note="$NESTED_NOTE" -v nested_file="$NESTED_LIST_FILE" "$AWK_PARSE"'
 BEGIN {
+  while ((getline nl < nested_file) > 0) {
+    if (nl != "") nested_outer[nl] = 1
+  }
+  close(nested_file)
   total_files = 0; total_bytes = 0
   img_count = 0; img_bytes = 0
   audio_count = 0; audio_bytes = 0
@@ -232,6 +239,12 @@ parse_row() {
 
   # Skip directory entries
   if (substr(lpath, length(lpath), 1) == "/") next
+
+  # Avoid double-counting outer nested archives whose inner contents were appended.
+  if (path in nested_outer) {
+    if (lpath ~ /\.apk$/) apk_count++
+    next
+  }
 
   total_files++
   total_bytes += sz

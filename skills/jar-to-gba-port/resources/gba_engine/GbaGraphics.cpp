@@ -211,6 +211,8 @@ bool GbaGraphics::setRegularBg(int layer, GbaBgRef item, int scrollX, int scroll
         bgLayers_[layer].reset();
         return false;
     }
+    // Release the previous background first so swapping two large BGs fits inside 64 KB BG VRAM.
+    bgLayers_[layer].reset();
     // Regular BG maps are >= 256x256 with the J2ME image padded at the top-left, so place the map's top-left
     // corner (not its center, which is what create_bg(x, y) positions) at (-scrollX, -scrollY).
     bn::regular_bg_ptr bg = item->create_bg(0, 0);

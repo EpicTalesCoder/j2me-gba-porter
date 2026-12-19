@@ -178,12 +178,6 @@ def _png_end(raw_bytes: bytes, start: int) -> Optional[int]:
     return None
 
 
-def extract_png_by_magic(raw_bytes: bytes) -> Optional[bytes]:
-    """Scan raw bytes for the first embedded PNG signature through its IEND chunk."""
-    pngs = extract_all_pngs(raw_bytes)
-    return pngs[0] if pngs else None
-
-
 def extract_all_pngs(raw_bytes: bytes) -> list[bytes]:
     """Return every well-formed PNG embedded in a blob (J2ME resource packs often concatenate many)."""
     found: list[bytes] = []
@@ -905,7 +899,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                     w = h = 0
                     if blob[:8] == PNG_SIG and len(blob) >= 24:
                         w, h = struct.unpack(">II", blob[16:24])
-                    atype = "sprite" if frame else classify_asset_type(w, h, forced)
+                    elif HAS_PIL:
+                        try:
+                            with Image.open(io.BytesIO(blob)) as probe_img:
+                                w, h = probe_img.size
+                        except Exception:
+                            w = h = 0
+                    if frame:
+                        atype = "sprite"
+                    elif w > 0 and h > 0 or forced != "auto":
+                        atype = classify_asset_type(w, h, forced)
+                    else:
+                        atype = "unknown"
                     print(f"[DRY-RUN][GFX] {label} -> graphics/{stem}.bmp ({atype}, {args.bpp}bpp, src={w}x{h})")
                     img_ok += 1
                     continue
@@ -951,7 +956,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         # 3. MIDI = J2ME background music: needs a tracker conversion (or --midi-to-wav)
         if ext in MIDI_EXTS:
-            if not src_path.read_bytes().startswith(b"MThd"):
+            with src_path.open("rb") as mf:
+                is_midi = mf.read(4) == b"MThd"
+            if not is_midi:
                 print(f"[WARN] {rel}: .mid file is neither MIDI (no MThd) nor a recoverable PNG; skipped.",
                       file=sys.stderr)
                 aud_skip += 1
