@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import unittest
 import wave
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -658,6 +660,436 @@ class AssetAndFontToolTests(unittest.TestCase):
             r3 = subprocess.run(["bash", "-c", harness_fail], env=env, capture_output=True, text=True)
             self.assertEqual(r3.returncode, 0, r3.stderr)
             self.assertIn("Soft-float check PASSED", r3.stdout)
+
+    def test_decompile_jar_cached_sha_mismatch_and_java_lt_17(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            jar = t / "dummy.jar"
+            jar.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            cache = t / "cache" / "j2me-gba-porter" / "decompilers"
+            cache.mkdir(parents=True)
+            vf_cached = cache / "vineflower-1.12.0.jar"
+            vf_cached.write_bytes(b"corrupted-vf")
+            cfr_cached = cache / "cfr-0.152.jar"
+            cfr_cached.write_bytes(b"corrupted-cfr")
+            scripts_tmp = t / "scripts"
+            scripts_tmp.mkdir()
+            script_copy = scripts_tmp / "decompile_jar.sh"
+            shutil.copy2(SCRIPTS_DIR / "decompile_jar.sh", script_copy)
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(t / "home"),
+                "XDG_CACHE_HOME": str(t / "cache"),
+            }
+            # Tampered cached JAR must be discarded and fail in --offline mode.
+            res = subprocess.run(
+                ["bash", str(script_copy), "--offline", str(jar), str(t / "out1")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("SHA-256 mismatch on cached", res.stderr)
+            self.assertFalse(vf_cached.exists())
+
+            # Java < 17 must skip Vineflower resolution completely and only require CFR.
+            fake_bin = t / "fakebin"
+            fake_bin.mkdir()
+            java_stub = fake_bin / "java"
+            java_stub.write_text('#!/usr/bin/env bash\necho \'openjdk version "11.0.22" 2024-01-16\' >&2\nexit 0\n', encoding="utf-8")
+            java_stub.chmod(0o755)
+            local_dec = t / "dec"
+            local_dec.mkdir()
+            (local_dec / "cfr-0.152.jar").write_bytes(b"fake-cfr")
+            env_j11 = {
+                **env,
+                "PATH": f"{fake_bin}:{env['PATH']}",
+                "J2ME_GBA_DECOMPILERS_DIR": str(local_dec),
+            }
+            res2 = subprocess.run(
+                ["bash", str(script_copy), "--offline", str(jar), str(t / "out2")],
+                env=env_j11,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("Skipping Vineflower", res2.stderr)
+            self.assertNotIn("Missing vineflower", res2.stderr)
+
+    def test_prepare_assets_dry_run_non_png_and_inspect_xapk_totals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            raw = t / "raw"
+            raw.mkdir()
+            prep.write_indexed_bmp(raw / "title.bmp", 240, 320, bytes(240 * 320), [(255, 0, 255), (10, 20, 30)], 4)
+            out_dry = subprocess.run(
+                [sys.executable, str(RESOURCES_DIR / "prepare_gba_assets.py"), "--raw-dir", str(raw), "--project-dir", str(t), "--dry-run"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(out_dry.returncode, 0, out_dry.stderr)
+            self.assertNotIn("(sprite,", out_dry.stdout)
+
+            # Nested .apk inside .xapk must not double-count total_files or total_bytes.
+            inner = t / "base.apk"
+            with zipfile.ZipFile(inner, "w", compression=zipfile.ZIP_STORED) as z:
+                z.writestr("AndroidManifest.xml", b"x" * 1000)
+                z.writestr("classes.dex", b"y" * (1024 * 1024))
+            outer = t / "game.xapk"
+            with zipfile.ZipFile(outer, "w", compression=zipfile.ZIP_STORED) as z:
+                z.write(inner, "base.apk")
+            inspect_sh = REPO_ROOT / "skills" / "mobile-2d-to-gba-demake" / "scripts" / "inspect_mobile_pkg.sh"
+            out_insp = subprocess.run(["bash", str(inspect_sh), str(outer)], capture_output=True, text=True)
+            self.assertEqual(out_insp.returncode, 0, out_insp.stderr)
+            self.assertIn("Total Files:      2 (1.00 MB uncompressed)", out_insp.stdout)
+
+
+class Round10AndAuditRegressionTests(unittest.TestCase):
+    def test_compound_pp_guards_and_elifdef_mask(self) -> None:
+        self.assertEqual(
+            vpf.compute_host_only_mask(["#if !defined(GBA_TARGET) && 0", "float x = 1;", "#endif"]),
+            [False, False, False],
+        )
+        self.assertEqual(
+            vpf.compute_host_only_mask(["#if defined(HOST_QA_TEST) || defined(GBA_TARGET)", "float x = 1;", "#endif"]),
+            [False, False, False],
+        )
+        self.assertEqual(
+            vpf.compute_host_only_mask(["#ifdef OTHER", "int a;", "#elifdef HOST_QA_TEST", "float b;", "#else", "float c;", "#endif"]),
+            [False, False, True, True, False, False, False],
+        )
+        self.assertEqual(
+            vpf.compute_host_only_mask(["#if (defined(HOST_QA_TEST))", "float b;", "#else", "int c;", "#endif"]),
+            [True, True, False, False, False],
+        )
+
+    def test_check_9_pp_branches_elifdef_while_for_do_while(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["game_states"] = {
+                "exact_count": 6,
+                "source_evidence": "UI:1",
+                "entries": [
+                    {"id": 0, "name": "MenuA", "java_ref": "A:1", "cpp_enum": "GameState::MenuA", "transitions": ["MenuB"]},
+                    {"id": 1, "name": "MenuB", "java_ref": "B:1", "cpp_enum": "GameState::MenuB", "transitions": ["MenuC"]},
+                    {"id": 2, "name": "MenuC", "java_ref": "C:1", "cpp_enum": "GameState::MenuC", "transitions": ["MenuD"]},
+                    {"id": 3, "name": "MenuD", "java_ref": "D:1", "cpp_enum": "GameState::MenuD", "transitions": ["MenuE"]},
+                    {"id": 4, "name": "MenuE", "java_ref": "E:1", "cpp_enum": "GameState::MenuE", "transitions": ["MenuF"]},
+                    {"id": 5, "name": "MenuF", "java_ref": "F:1", "cpp_enum": "GameState::MenuF", "transitions": [], "terminal": True},
+                ],
+            }
+            src = """
+            void render(GameState s) {
+                switch (s) {
+                    case GameState::MenuA:
+#ifdef SKIP
+                        return;
+#else
+                        drawMenuA();
+#endif
+                        break;
+                    case GameState::MenuB:
+#ifdef DEBUG
+                        drawDebugB();
+                        break;
+#else
+                        drawMenuB();
+                        break;
+#endif
+                    case GameState::MenuC:
+                        if (!ok)
+#ifdef A
+                            log();
+#elifdef B
+                            return;
+#else
+                            return;
+#endif
+                        drawMenuC();
+                        break;
+                    case GameState::MenuD:
+                        while (cond())
+                            return;
+                        drawMenuD();
+                        break;
+                    case GameState::MenuE:
+                        for (int i = 0; i < 3; ++i)
+                            break;
+                        drawMenuE();
+                        break;
+                    case GameState::MenuF:
+                        do {
+                            drawMenuF();
+                        } while (cond());
+                        break;
+                        drawWrongF();
+                }
+            }
+            """
+            _write_project(root, m, {"ui.cpp": src})
+            c9 = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(c9.errors, [], c9.errors)
+            self.assertNotIn("drawWrongF", str(c9.stats["renderer_groups"]))
+
+    def test_check_10_cont_stack_and_do_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["binary_assets_inventory"] = [
+                {"raw_path": "k0.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "keyframe"},
+                {"raw_path": "k1.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "loadTable"},
+                {"raw_path": "k2.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "stepItem"},
+            ]
+            src = """
+            int f(int base, int stride) {
+                do loadTable(); while (false);
+                do
+                    stride * stepItem();
+                while (false);
+                return base +
+#ifdef EXTRA
+                    stride * other();
+#else
+                    stride * keyframe();
+#endif
+            }
+            """
+            _write_project(root, m, {"anim.cpp": src})
+            c10 = vpf.check_10_runtime_asset_consumption(m, root, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(c10.errors, [], c10.errors)
+
+    def test_check_11_token_boundary_matching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["game_states"] = {
+                "exact_count": 3,
+                "source_evidence": "UI:1",
+                "entries": [
+                    {"id": 0, "name": "MenuPlay", "java_ref": "P:1", "cpp_enum": "GameState::MenuPlay", "transitions": ["MenuHelp"]},
+                    {"id": 1, "name": "MenuHelp", "java_ref": "H:1", "cpp_enum": "GameState::MenuHelp", "transitions": ["MainMenu"]},
+                    {"id": 2, "name": "MainMenu", "java_ref": "M:1", "cpp_enum": "GameState::MainMenu", "transitions": [], "terminal": True},
+                ],
+            }
+            _write_project(root, m, {"ui.cpp": ""}, screenshots=["gameplay.png", "help_overlay.png", "01_main_menu.png"])
+            c11 = vpf.check_11_screenshot_coverage(m, root, strict=True)
+            self.assertEqual(c11.stats["missing_ui_screenshots"], ["MenuPlay"])
+
+    def test_round11_gba_only_exit_acronyms_ternary_and_while_without_semi(self) -> None:
+        # 1) check_9 must NOT resurrect exited MenuA across #ifndef HOST_QA_TEST / #else (host_only) / #endif
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["game_states"] = {
+                "exact_count": 3,
+                "source_evidence": "UI:1",
+                "entries": [
+                    {"id": 0, "name": "MenuA", "java_ref": "A:1", "cpp_enum": "GameState::MenuA", "transitions": ["MenuB"]},
+                    {"id": 1, "name": "MenuB", "java_ref": "B:1", "cpp_enum": "GameState::MenuB", "transitions": ["MenuC"]},
+                    {"id": 2, "name": "MenuC", "java_ref": "C:1", "cpp_enum": "GameState::MenuC", "transitions": [], "terminal": True},
+                ],
+            }
+            src = """
+            void render(GameState s) {
+                switch (s) {
+                    case GameState::MenuA:
+                        drawMenuA();
+#ifndef HOST_QA_TEST
+                        return;
+#else
+                        return;
+#endif
+                    case GameState::MenuB:
+                        drawMenuB();
+                        break;
+                    case GameState::MenuC:
+                        if (a) { prep(); } while (cond())
+                            return;
+                        drawMenuC();
+                        break;
+                }
+            }
+            """
+            _write_project(root, m, {"ui.cpp": src})
+            c9 = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(c9.errors, [], c9.errors)
+            self.assertEqual(c9.stats["renderer_groups"].get("drawMenuA"), ["MenuA"])
+            self.assertEqual(c9.stats["renderer_groups"].get("drawMenuB"), ["MenuB"])
+            self.assertEqual(c9.stats["renderer_groups"].get("drawMenuC"), ["MenuC"])
+
+        # 2) check_11 handles acronyms and letter/digit splits without false positives
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["game_states"] = {
+                "exact_count": 5,
+                "source_evidence": "UI:1",
+                "entries": [
+                    {"id": 0, "name": "HUDMenu", "java_ref": "H:1", "cpp_enum": "GameState::HUDMenu", "transitions": ["UIHelp"]},
+                    {"id": 1, "name": "UIHelp", "java_ref": "U:1", "cpp_enum": "GameState::UIHelp", "transitions": ["MenuWin2"]},
+                    {"id": 2, "name": "MenuWin2", "java_ref": "W:1", "cpp_enum": "GameState::MenuWin2", "transitions": ["MenuMode2D"]},
+                    {"id": 3, "name": "MenuMode2D", "java_ref": "M:1", "cpp_enum": "GameState::MenuMode2D", "transitions": ["MenuWin3"]},
+                    {"id": 4, "name": "MenuWin3", "java_ref": "W3:1", "cpp_enum": "GameState::MenuWin3", "transitions": [], "terminal": True},
+                ],
+            }
+            _write_project(
+                root, m, {"ui.cpp": ""},
+                screenshots=["hud_menu.png", "ui_help.png", "win_2.png", "mode2d.png", "03_win_30.png"],
+            )
+            c11 = vpf.check_11_screenshot_coverage(m, root, strict=True)
+            self.assertEqual(c11.stats["missing_ui_screenshots"], ["MenuWin3"])
+
+        # 3) check_10 treats ternary trailing ':' as continuation (while ignoring labels / access specifiers)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["binary_assets_inventory"] = [
+                {"raw_path": "k0.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "keyframe"},
+                {"raw_path": "k1.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "deadDecl"},
+            ]
+            src = """
+            class Foo {
+            public:
+                int* deadDecl();
+                int f(bool c, int stride) {
+                    return c ? 0 :
+                        stride * keyframe();
+                }
+            };
+            """
+            _write_project(root, m, {"anim.cpp": src})
+            c10 = vpf.check_10_runtime_asset_consumption(m, root, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(len(c10.errors), 1, c10.errors)
+            self.assertIn("deadDecl", c10.errors[0])
+
+    def test_round12_love_gba_elif_inline_labels_ternary_dw_tail_and_build_dedup(self) -> None:
+        # 1) Nested .love inside .zip must stay classified as LOVE2D / PASS_2D_READABLE
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            love = t / "game.love"
+            with zipfile.ZipFile(love, "w", compression=zipfile.ZIP_STORED) as z:
+                z.writestr("main.lua", b"function love.draw() end\n")
+                z.writestr("conf.lua", b"function love.conf(t) end\n")
+                z.writestr("hero.png", b"\x89PNG\r\n\x1a\n")
+            outer = t / "bundle.zip"
+            with zipfile.ZipFile(outer, "w", compression=zipfile.ZIP_STORED) as z:
+                z.write(love, "game.love")
+            inspect_sh = REPO_ROOT / "skills" / "mobile-2d-to-gba-demake" / "scripts" / "inspect_mobile_pkg.sh"
+            out = subprocess.run(["bash", str(inspect_sh), str(outer)], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("LOVE2D / Lua", out.stdout)
+            self.assertIn("PASS_2D_READABLE", out.stdout)
+
+        # 2) check_9: GBA_POS exit + #elif must NOT resurrect case; do-while close + trailing `if (x)` must keep guard
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["game_states"] = {
+                "exact_count": 2,
+                "source_evidence": "UI:1",
+                "entries": [
+                    {"id": 0, "name": "MenuA", "java_ref": "A:1", "cpp_enum": "GameState::MenuA", "transitions": ["MenuB"]},
+                    {"id": 1, "name": "MenuB", "java_ref": "B:1", "cpp_enum": "GameState::MenuB", "transitions": [], "terminal": True},
+                ],
+            }
+            src = """
+            void render(GameState s) {
+                switch (s) {
+                    case GameState::MenuA:
+#ifdef GBA_TARGET
+                        drawMenuA();
+                        return;
+#elif defined(OTHER)
+                        foo();
+#endif
+                        drawWrongA();
+                        break;
+                    case GameState::MenuB:
+                        do { step(); } while (cond()); if (x)
+                            return;
+                        drawMenuB();
+                        break;
+                }
+            }
+            """
+            _write_project(root, m, {"ui.cpp": src})
+            c9 = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(c9.errors, [], c9.errors)
+            self.assertEqual(c9.stats["renderer_groups"].get("drawMenuA"), ["MenuA"])
+            self.assertEqual(c9.stats["renderer_groups"].get("drawMenuB"), ["MenuB"])
+
+        # 3) check_10: inline labels/access specifiers must NOT mask dead decl; single-ident ternary arm must count
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["binary_assets_inventory"] = [
+                {"raw_path": "k0.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "keyframe"},
+                {"raw_path": "k1.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "deadPub"},
+                {"raw_path": "k2.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "deadCase"},
+                {"raw_path": "k3.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "deadLbl"},
+            ]
+            src = """
+            class Foo { public:
+                int* deadPub();
+            };
+            int f(int x, bool flag, int alpha, int stride) {
+                switch (x) { case 1:
+                    int* deadCase();
+                    break;
+                }
+                if (1) { lbl:
+                    int* deadLbl();
+                }
+                return flag ?
+                    alpha :
+                    stride * keyframe();
+            }
+            """
+            _write_project(root, m, {"anim.cpp": src})
+            c10 = vpf.check_10_runtime_asset_consumption(m, root, vpf.collect_cpp_files(root), strict=True)
+            err_text = "\n".join(c10.errors)
+            self.assertEqual(len(c10.errors), 3, err_text)
+            for dead in ("deadPub", "deadCase", "deadLbl"):
+                self.assertIn(dead, err_text)
+            self.assertNotIn("keyframe", err_text)
+
+        # 4) build_and_verify_gba.sh: append_unique_src resists CDPATH and deduplicates symlinks; BUTANO_FILTER_ARGS ignores relative LIBBUTANO
+        script = (SCRIPTS_DIR / "build_and_verify_gba.sh").read_text(encoding="utf-8")
+        helper_start = script.index("    local support_srcs=()")
+        helper_end = script.index("    local inc_flags=(-I. -Isrc)", helper_start)
+        dedup_src = script[helper_start:helper_end]
+        filt_start = script.index('LIBBUTANO_RAW="$(makefile_var LIBBUTANO)"')
+        filt_end = script.index('if [ -n "$PROJECT_WARNINGS" ]; then', filt_start)
+        filt_src = script[filt_start:filt_end]
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cdroot = t / "cdroot"
+            (cdroot / "gba_engine").mkdir(parents=True)
+            proj = t / "proj"
+            (proj / "src" / "gba_engine").mkdir(parents=True)
+            (proj / "src" / "gba_engine" / "foo.cpp").write_text("int x;\n", encoding="utf-8")
+            (proj / "gba_engine").symlink_to(proj / "src" / "gba_engine")
+            build_log = t / "build.log"
+            build_log.write_text("../butano/include/bn_foo.h:10:5: warning: ignorable\nsrc/game.cpp:3:1: warning: real\n", encoding="utf-8")
+            harness = (
+                "set -euo pipefail\n"
+                f"cd '{proj}'\n"
+                "EXTRA_SUPPORT_SRCS=()\n"
+                f"export CDPATH='{cdroot}'\n"
+                "run_dedup() {\n"
+                + dedup_src
+                + 'printf "COUNT=%d\\n" "${#support_srcs[@]}"\n'
+                + "}\nrun_dedup\n"
+                + 'makefile_var() { echo "../butano/butano"; }\n'
+                + f'BUTANO_ROOT="/resolved/butano"\nBUILD_LOG="{build_log}"\n'
+                + filt_src
+                + 'printf "WARN=%s\\n" "$PROJECT_WARNINGS"\n'
+            )
+            res = subprocess.run(["bash", "-c", harness], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("COUNT=1", res.stdout)
+            self.assertIn("src/game.cpp:3:1: warning: real", res.stdout)
+            self.assertNotIn("ignorable", res.stdout)
 
 
 if __name__ == "__main__":
