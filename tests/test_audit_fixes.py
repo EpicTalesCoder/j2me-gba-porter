@@ -962,6 +962,135 @@ class Round10AndAuditRegressionTests(unittest.TestCase):
             self.assertEqual(len(c10.errors), 1, c10.errors)
             self.assertIn("deadDecl", c10.errors[0])
 
+    def test_round12_love_gba_elif_inline_labels_ternary_dw_tail_and_build_dedup(self) -> None:
+        # 1) Nested .love inside .zip must stay classified as LOVE2D / PASS_2D_READABLE
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            love = t / "game.love"
+            with zipfile.ZipFile(love, "w", compression=zipfile.ZIP_STORED) as z:
+                z.writestr("main.lua", b"function love.draw() end\n")
+                z.writestr("conf.lua", b"function love.conf(t) end\n")
+                z.writestr("hero.png", b"\x89PNG\r\n\x1a\n")
+            outer = t / "bundle.zip"
+            with zipfile.ZipFile(outer, "w", compression=zipfile.ZIP_STORED) as z:
+                z.write(love, "game.love")
+            inspect_sh = REPO_ROOT / "skills" / "mobile-2d-to-gba-demake" / "scripts" / "inspect_mobile_pkg.sh"
+            out = subprocess.run(["bash", str(inspect_sh), str(outer)], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("LOVE2D / Lua", out.stdout)
+            self.assertIn("PASS_2D_READABLE", out.stdout)
+
+        # 2) check_9: GBA_POS exit + #elif must NOT resurrect case; do-while close + trailing `if (x)` must keep guard
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["game_states"] = {
+                "exact_count": 2,
+                "source_evidence": "UI:1",
+                "entries": [
+                    {"id": 0, "name": "MenuA", "java_ref": "A:1", "cpp_enum": "GameState::MenuA", "transitions": ["MenuB"]},
+                    {"id": 1, "name": "MenuB", "java_ref": "B:1", "cpp_enum": "GameState::MenuB", "transitions": [], "terminal": True},
+                ],
+            }
+            src = """
+            void render(GameState s) {
+                switch (s) {
+                    case GameState::MenuA:
+#ifdef GBA_TARGET
+                        drawMenuA();
+                        return;
+#elif defined(OTHER)
+                        foo();
+#endif
+                        drawWrongA();
+                        break;
+                    case GameState::MenuB:
+                        do { step(); } while (cond()); if (x)
+                            return;
+                        drawMenuB();
+                        break;
+                }
+            }
+            """
+            _write_project(root, m, {"ui.cpp": src})
+            c9 = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(c9.errors, [], c9.errors)
+            self.assertEqual(c9.stats["renderer_groups"].get("drawMenuA"), ["MenuA"])
+            self.assertEqual(c9.stats["renderer_groups"].get("drawMenuB"), ["MenuB"])
+
+        # 3) check_10: inline labels/access specifiers must NOT mask dead decl; single-ident ternary arm must count
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["binary_assets_inventory"] = [
+                {"raw_path": "k0.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "keyframe"},
+                {"raw_path": "k1.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "deadPub"},
+                {"raw_path": "k2.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "deadCase"},
+                {"raw_path": "k3.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "deadLbl"},
+            ]
+            src = """
+            class Foo { public:
+                int* deadPub();
+            };
+            int f(int x, bool flag, int alpha, int stride) {
+                switch (x) { case 1:
+                    int* deadCase();
+                    break;
+                }
+                if (1) { lbl:
+                    int* deadLbl();
+                }
+                return flag ?
+                    alpha :
+                    stride * keyframe();
+            }
+            """
+            _write_project(root, m, {"anim.cpp": src})
+            c10 = vpf.check_10_runtime_asset_consumption(m, root, vpf.collect_cpp_files(root), strict=True)
+            err_text = "\n".join(c10.errors)
+            self.assertEqual(len(c10.errors), 3, err_text)
+            for dead in ("deadPub", "deadCase", "deadLbl"):
+                self.assertIn(dead, err_text)
+            self.assertNotIn("keyframe", err_text)
+
+        # 4) build_and_verify_gba.sh: append_unique_src resists CDPATH and deduplicates symlinks; BUTANO_FILTER_ARGS ignores relative LIBBUTANO
+        script = (SCRIPTS_DIR / "build_and_verify_gba.sh").read_text(encoding="utf-8")
+        helper_start = script.index("    local support_srcs=()")
+        helper_end = script.index("    local inc_flags=(-I. -Isrc)", helper_start)
+        dedup_src = script[helper_start:helper_end]
+        filt_start = script.index('LIBBUTANO_RAW="$(makefile_var LIBBUTANO)"')
+        filt_end = script.index('if [ -n "$PROJECT_WARNINGS" ]; then', filt_start)
+        filt_src = script[filt_start:filt_end]
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cdroot = t / "cdroot"
+            (cdroot / "gba_engine").mkdir(parents=True)
+            proj = t / "proj"
+            (proj / "src" / "gba_engine").mkdir(parents=True)
+            (proj / "src" / "gba_engine" / "foo.cpp").write_text("int x;\n", encoding="utf-8")
+            (proj / "gba_engine").symlink_to(proj / "src" / "gba_engine")
+            build_log = t / "build.log"
+            build_log.write_text("../butano/include/bn_foo.h:10:5: warning: ignorable\nsrc/game.cpp:3:1: warning: real\n", encoding="utf-8")
+            harness = (
+                "set -euo pipefail\n"
+                f"cd '{proj}'\n"
+                "EXTRA_SUPPORT_SRCS=()\n"
+                f"export CDPATH='{cdroot}'\n"
+                "run_dedup() {\n"
+                + dedup_src
+                + 'printf "COUNT=%d\\n" "${#support_srcs[@]}"\n'
+                + "}\nrun_dedup\n"
+                + 'makefile_var() { echo "../butano/butano"; }\n'
+                + f'BUTANO_ROOT="/resolved/butano"\nBUILD_LOG="{build_log}"\n'
+                + filt_src
+                + 'printf "WARN=%s\\n" "$PROJECT_WARNINGS"\n'
+            )
+            res = subprocess.run(["bash", "-c", harness], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("COUNT=1", res.stdout)
+            self.assertIn("src/game.cpp:3:1: warning: real", res.stdout)
+            self.assertNotIn("ignorable", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -302,16 +302,20 @@ run_host_tests() {
 
     local support_srcs=()
     local seen_srcs=$'\n'
-    local dir s real_s
+    append_unique_src() {
+        local p="$1" real_p
+        real_p="$(CDPATH='' cd -- "$(dirname -- "$p")" && pwd -P)/$(basename -- "$p")"
+        case "$seen_srcs" in
+            *$'\n'"$real_p"$'\n'*) return 0 ;;
+        esac
+        seen_srcs="${seen_srcs}${real_p}"$'\n'
+        support_srcs+=("$p")
+    }
+    local dir s
     for dir in src/platform src/engine src/gba_platform src/gba_engine gba_platform gba_engine; do
         if [ -d "$dir" ]; then
             while IFS= read -r s; do
-                real_s="$(cd "$(dirname "$s")" && pwd -P)/$(basename "$s")"
-                case "$seen_srcs" in
-                    *$'\n'"$real_s"$'\n'*) continue ;;
-                esac
-                seen_srcs="${seen_srcs}${real_s}"$'\n'
-                support_srcs+=("$s")
+                append_unique_src "$s"
             done < <(find "$dir" -maxdepth 2 -type f -name "*.cpp" ! -name "main.cpp" | sort)
         fi
     done
@@ -320,12 +324,7 @@ run_host_tests() {
             echo "[ERROR] --support file not found: $s" >&2
             return 1
         fi
-        real_s="$(cd "$(dirname "$s")" && pwd -P)/$(basename "$s")"
-        case "$seen_srcs" in
-            *$'\n'"$real_s"$'\n'*) continue ;;
-        esac
-        seen_srcs="${seen_srcs}${real_s}"$'\n'
-        support_srcs+=("$s")
+        append_unique_src "$s"
     done
 
     local inc_flags=(-I. -Isrc)
@@ -778,7 +777,12 @@ if [ -n "${BUTANO:-}" ] && [ "${BUTANO%/}" != "$BUTANO_ROOT" ]; then
     BUTANO_FILTER_ARGS+=(-e "${BUTANO%/}/")
 fi
 if [ -n "$LIBBUTANO_RAW" ] && [[ "$LIBBUTANO_RAW" != *'$('* ]]; then
-    BUTANO_FILTER_ARGS+=(-e "${LIBBUTANO_RAW%/}/")
+    LIBBUTANO_TRIM="${LIBBUTANO_RAW%/}"
+    BUTANO_FILTER_ARGS+=(-e "${LIBBUTANO_TRIM}/")
+    if [ "$(basename -- "$LIBBUTANO_TRIM")" = "butano" ]; then
+        LIBBUTANO_PARENT="$(dirname -- "$LIBBUTANO_TRIM")"
+        [ "$LIBBUTANO_PARENT" = "." ] || [ "$LIBBUTANO_PARENT" = "/" ] || BUTANO_FILTER_ARGS+=(-e "${LIBBUTANO_PARENT%/}/")
+    fi
 fi
 PROJECT_WARNINGS="$(grep -E ':[0-9]+:([0-9]+:)? warning:' "$BUILD_LOG" | grep -v "${BUTANO_FILTER_ARGS[@]}" | sort -u || true)"
 if [ -n "$PROJECT_WARNINGS" ]; then

@@ -1402,10 +1402,10 @@ def _split_ident_tokens(text: str) -> list[str]:
     return [tok for tok in re.split(r"[^A-Za-z0-9]+", spaced.lower()) if tok]
 
 
-def _is_do_while_close(line: str) -> bool:
+def _do_while_close_tail(line: str) -> str | None:
     m = re.match(r"^\s*\}\s*while\s*\(", line)
     if not m:
-        return False
+        return None
     bal = 0
     for i in range(m.end() - 1, len(line)):
         ch = line[i]
@@ -1414,8 +1414,9 @@ def _is_do_while_close(line: str) -> bool:
         elif ch == ")":
             bal -= 1
             if bal == 0:
-                return line[i + 1 :].lstrip().startswith(";")
-    return False
+                rest = line[i + 1 :].lstrip()
+                return rest[1:].strip() if rest.startswith(";") else None
+    return None
 
 
 def _contains_token_seq(haystack: list[str], needle: list[str]) -> bool:
@@ -1458,7 +1459,7 @@ DEFAULT_LABEL_RE = re.compile(r"\bdefault\s*:(?!:)")
 IF_OPEN_RE = re.compile(r"\b(?:if(?:\s+constexpr)?|while|for)\s*\(")
 ELSE_END_RE = re.compile(r"\belse\s*$")
 LABEL_OR_ACCESS_RE = re.compile(
-    r"^(?:case\b|default\s*:|(?:public|private|protected)\s*:|[A-Za-z_][A-Za-z0-9_]*\s*:\s*$)"
+    r"(?:^|[{;])\s*(?:case\b(?:[^?:]|::)*:(?!:)|default\s*:|(?:public|private|protected)\s*:|[A-Za-z_][A-Za-z0-9_]*\s*:)\s*$"
 )
 PP_BRANCH_RE = re.compile(r"^#\s*(if|ifdef|ifndef|else|elif|elifdef|elifndef|endif)\b(.*)$")
 
@@ -1592,7 +1593,8 @@ def check_9_ui_screen_separation(
                                 "body": case_body_depth,
                                 "pending": pending_unbraced_cond,
                                 "paren": if_paren_depth,
-                                "gba_only": gba_only,
+                                "gba_branch": gba_only,
+                                "gba_exited": False,
                                 "saw_else": False,
                                 "cur_exited": False,
                                 "all_exited": True,
@@ -1600,17 +1602,26 @@ def check_9_ui_screen_separation(
                         )
                     elif dir_kw in ("else", "elif", "elifdef", "elifndef") and cond_stack:
                         frame = cond_stack[-1]
+                        if frame["gba_branch"] and frame["cur_exited"]:
+                            frame["gba_exited"] = True
                         frame["all_exited"] = frame["all_exited"] and frame["cur_exited"]
                         frame["cur_exited"] = False
                         if dir_kw == "else":
                             frame["saw_else"] = True
+                            frame["gba_branch"] = False
+                        else:
+                            frame["gba_branch"] = classify_pp_guard(dir_kw, m_pp.group(2))[0] == "GBA_POS"
                         if frame["active"]:
                             _restore_frame(frame)
                     elif dir_kw == "endif" and cond_stack:
                         frame = cond_stack.pop()
                         frame["all_exited"] = frame["all_exited"] and frame["cur_exited"]
                         if frame["active"]:
-                            if (frame["saw_else"] and frame["all_exited"]) or (frame["gba_only"] and frame["cur_exited"]):
+                            if (
+                                (frame["saw_else"] and frame["all_exited"])
+                                or frame["gba_exited"]
+                                or (frame["gba_branch"] and frame["cur_exited"])
+                            ):
                                 _reset_case_state()
                                 if cond_stack:
                                     cond_stack[-1]["cur_exited"] = True
@@ -1644,14 +1655,15 @@ def check_9_ui_screen_separation(
                     saw_stmt = True
                 elif not case_matches and stripped_line and not stripped_line.startswith(("}", "{")):
                     saw_stmt = True
-                is_do_while_close = _is_do_while_close(stripped_line)
-                has_cond_header = not is_do_while_close and IF_OPEN_RE.search(line) is not None
+                dw_tail = _do_while_close_tail(stripped_line)
+                cond_src = dw_tail if dw_tail is not None else stripped_line
+                has_cond_header = IF_OPEN_RE.search(cond_src) is not None
                 was_in_if_cond = if_paren_depth > 0
                 is_cond_guarded = (
                     was_in_if_cond
                     or pending_unbraced_cond
                     or has_cond_header
-                    or re.search(r"\belse\b", line) is not None
+                    or re.search(r"\belse\b", cond_src) is not None
                 )
                 exited_case = case_brace_depth < case_body_depth
                 top_level_exit = (
@@ -1664,16 +1676,16 @@ def check_9_ui_screen_separation(
                     if cond_stack:
                         cond_stack[-1]["cur_exited"] = True
                 elif stripped_line:
-                    cond_line = TRAILING_ATTR_RE.sub("", stripped_line).strip()
+                    cond_line = TRAILING_ATTR_RE.sub("", cond_src).strip()
                     if was_in_if_cond:
                         if_paren_depth += stripped_line.count("(") - stripped_line.count(")")
                         if if_paren_depth <= 0:
                             if_paren_depth = 0
                             pending_unbraced_cond = cond_line.endswith(")")
                     elif cond_line:
-                        if_matches = [] if is_do_while_close else list(IF_OPEN_RE.finditer(stripped_line))
+                        if_matches = list(IF_OPEN_RE.finditer(cond_src))
                         if if_matches:
-                            tail = stripped_line[if_matches[-1].start() :]
+                            tail = cond_src[if_matches[-1].start() :]
                             bal = tail.count("(") - tail.count(")")
                             if bal > 0:
                                 if_paren_depth = bal
@@ -1682,6 +1694,8 @@ def check_9_ui_screen_separation(
                                 pending_unbraced_cond = cond_line.endswith(")") or ELSE_END_RE.search(cond_line) is not None
                         else:
                             pending_unbraced_cond = ELSE_END_RE.search(cond_line) is not None
+                    elif dw_tail is not None:
+                        pending_unbraced_cond = False
 
     fn_to_states: dict[str, list[str]] = {}
     missing_dispatch: list[str] = []
@@ -1789,7 +1803,8 @@ def check_10_runtime_asset_consumption(
                     call_re = re.compile(rf"\b{re.escape(leaf)}\s*\(")
                     for cf in cpp_files:
                         prev_expr_cont = False
-                        cont_stack: list[bool] = []
+                        ternary_depth = 0
+                        cont_stack: list[tuple[bool, int]] = []
                         for idx, line in enumerate(cf.code_lines):
                             if cf.host_only_mask[idx]:
                                 continue
@@ -1799,9 +1814,9 @@ def check_10_runtime_asset_consumption(
                                 if m_pp:
                                     dir_kw = m_pp.group(1)
                                     if dir_kw in ("if", "ifdef", "ifndef"):
-                                        cont_stack.append(prev_expr_cont)
+                                        cont_stack.append((prev_expr_cont, ternary_depth))
                                     elif dir_kw in ("else", "elif", "elifdef", "elifndef") and cont_stack:
-                                        prev_expr_cont = cont_stack[-1]
+                                        prev_expr_cont, ternary_depth = cont_stack[-1]
                                     elif dir_kw == "endif" and cont_stack:
                                         cont_stack.pop()
                                 continue
@@ -1809,11 +1824,24 @@ def check_10_runtime_asset_consumption(
                                 if _is_call_site(line, m.start(), prev_expr_cont=prev_expr_cont):
                                     call_hits += 1
                             if stripped:
-                                prev_expr_cont = EXPR_CONT_END_RE.search(stripped) is not None or (
-                                    stripped.endswith(":")
-                                    and not stripped.endswith("::")
-                                    and LABEL_OR_ACCESS_RE.match(stripped) is None
-                                )
+                                ends_single_colon = stripped.endswith(":") and not stripped.endswith("::")
+                                if ";" in stripped or "{" in stripped or "}" in stripped:
+                                    ternary_depth = 0
+                                seg = re.split(r"[;{}]", stripped)[-1]
+                                body = seg[:-1] if (ends_single_colon and seg.endswith(":")) else seg
+                                q_cnt = body.count("?")
+                                c_cnt = len(re.findall(r"(?<!:):(?!:)", body))
+                                open_before_colon = max(0, ternary_depth + q_cnt - c_cnt)
+                                if ends_single_colon:
+                                    if open_before_colon > 0:
+                                        prev_expr_cont = True
+                                        ternary_depth = open_before_colon - 1
+                                    else:
+                                        prev_expr_cont = LABEL_OR_ACCESS_RE.search(stripped) is None
+                                        ternary_depth = 0
+                                else:
+                                    ternary_depth = open_before_colon
+                                    prev_expr_cont = EXPR_CONT_END_RE.search(stripped) is not None
                     if call_hits == 0:
                         dead_runtime += 1
                         msg = (

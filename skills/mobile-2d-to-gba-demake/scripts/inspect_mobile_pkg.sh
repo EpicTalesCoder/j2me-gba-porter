@@ -243,6 +243,7 @@ parse_row() {
   # Avoid double-counting outer nested archives whose inner contents were appended.
   if (path in nested_outer) {
     if (lpath ~ /\.apk$/) apk_count++
+    if (lpath ~ /\.love$/) has_love = 1
     next
   }
 
