@@ -1396,8 +1396,26 @@ def _norm_ident(text: str) -> str:
 
 
 def _split_ident_tokens(text: str) -> list[str]:
-    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", text)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", text)
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", spaced)
+    spaced = re.sub(r"(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])", "_", spaced)
     return [tok for tok in re.split(r"[^A-Za-z0-9]+", spaced.lower()) if tok]
+
+
+def _is_do_while_close(line: str) -> bool:
+    m = re.match(r"^\s*\}\s*while\s*\(", line)
+    if not m:
+        return False
+    bal = 0
+    for i in range(m.end() - 1, len(line)):
+        ch = line[i]
+        if ch == "(":
+            bal += 1
+        elif ch == ")":
+            bal -= 1
+            if bal == 0:
+                return line[i + 1 :].lstrip().startswith(";")
+    return False
 
 
 def _contains_token_seq(haystack: list[str], needle: list[str]) -> bool:
@@ -1438,9 +1456,11 @@ TEMPLATE_PREFIX_RE = re.compile(_DECL_HEADER_PREFIX + r"\s*$")
 TRAILING_ATTR_RE = re.compile(r"(?:\s*\[\[[^\]]*\]\])+$")
 DEFAULT_LABEL_RE = re.compile(r"\bdefault\s*:(?!:)")
 IF_OPEN_RE = re.compile(r"\b(?:if(?:\s+constexpr)?|while|for)\s*\(")
-DO_WHILE_CLOSE_RE = re.compile(r"^\s*\}\s*while\b")
 ELSE_END_RE = re.compile(r"\belse\s*$")
-PP_BRANCH_RE = re.compile(r"^#\s*(if|ifdef|ifndef|else|elif|elifdef|elifndef|endif)\b")
+LABEL_OR_ACCESS_RE = re.compile(
+    r"^(?:case\b|default\s*:|(?:public|private|protected)\s*:|[A-Za-z_][A-Za-z0-9_]*\s*:\s*$)"
+)
+PP_BRANCH_RE = re.compile(r"^#\s*(if|ifdef|ifndef|else|elif|elifdef|elifndef|endif)\b(.*)$")
 
 
 def _is_template_return_prefix(target: str) -> bool:
@@ -1562,6 +1582,7 @@ def check_9_ui_screen_separation(
                 if m_pp:
                     dir_kw = m_pp.group(1)
                     if dir_kw in ("if", "ifdef", "ifndef"):
+                        gba_only = classify_pp_guard(dir_kw, m_pp.group(2))[0] == "GBA_POS"
                         cond_stack.append(
                             {
                                 "active": bool(active_cases),
@@ -1571,6 +1592,7 @@ def check_9_ui_screen_separation(
                                 "body": case_body_depth,
                                 "pending": pending_unbraced_cond,
                                 "paren": if_paren_depth,
+                                "gba_only": gba_only,
                                 "saw_else": False,
                                 "cur_exited": False,
                                 "all_exited": True,
@@ -1588,7 +1610,7 @@ def check_9_ui_screen_separation(
                         frame = cond_stack.pop()
                         frame["all_exited"] = frame["all_exited"] and frame["cur_exited"]
                         if frame["active"]:
-                            if frame["saw_else"] and frame["all_exited"]:
+                            if (frame["saw_else"] and frame["all_exited"]) or (frame["gba_only"] and frame["cur_exited"]):
                                 _reset_case_state()
                                 if cond_stack:
                                     cond_stack[-1]["cur_exited"] = True
@@ -1622,7 +1644,7 @@ def check_9_ui_screen_separation(
                     saw_stmt = True
                 elif not case_matches and stripped_line and not stripped_line.startswith(("}", "{")):
                     saw_stmt = True
-                is_do_while_close = DO_WHILE_CLOSE_RE.match(stripped_line) is not None
+                is_do_while_close = _is_do_while_close(stripped_line)
                 has_cond_header = not is_do_while_close and IF_OPEN_RE.search(line) is not None
                 was_in_if_cond = if_paren_depth > 0
                 is_cond_guarded = (
@@ -1787,7 +1809,11 @@ def check_10_runtime_asset_consumption(
                                 if _is_call_site(line, m.start(), prev_expr_cont=prev_expr_cont):
                                     call_hits += 1
                             if stripped:
-                                prev_expr_cont = EXPR_CONT_END_RE.search(stripped) is not None
+                                prev_expr_cont = EXPR_CONT_END_RE.search(stripped) is not None or (
+                                    stripped.endswith(":")
+                                    and not stripped.endswith("::")
+                                    and LABEL_OR_ACCESS_RE.match(stripped) is None
+                                )
                     if call_hits == 0:
                         dead_runtime += 1
                         msg = (

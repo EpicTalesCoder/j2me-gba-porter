@@ -875,6 +875,93 @@ class Round10AndAuditRegressionTests(unittest.TestCase):
             c11 = vpf.check_11_screenshot_coverage(m, root, strict=True)
             self.assertEqual(c11.stats["missing_ui_screenshots"], ["MenuPlay"])
 
+    def test_round11_gba_only_exit_acronyms_ternary_and_while_without_semi(self) -> None:
+        # 1) check_9 must NOT resurrect exited MenuA across #ifndef HOST_QA_TEST / #else (host_only) / #endif
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["game_states"] = {
+                "exact_count": 3,
+                "source_evidence": "UI:1",
+                "entries": [
+                    {"id": 0, "name": "MenuA", "java_ref": "A:1", "cpp_enum": "GameState::MenuA", "transitions": ["MenuB"]},
+                    {"id": 1, "name": "MenuB", "java_ref": "B:1", "cpp_enum": "GameState::MenuB", "transitions": ["MenuC"]},
+                    {"id": 2, "name": "MenuC", "java_ref": "C:1", "cpp_enum": "GameState::MenuC", "transitions": [], "terminal": True},
+                ],
+            }
+            src = """
+            void render(GameState s) {
+                switch (s) {
+                    case GameState::MenuA:
+                        drawMenuA();
+#ifndef HOST_QA_TEST
+                        return;
+#else
+                        return;
+#endif
+                    case GameState::MenuB:
+                        drawMenuB();
+                        break;
+                    case GameState::MenuC:
+                        if (a) { prep(); } while (cond())
+                            return;
+                        drawMenuC();
+                        break;
+                }
+            }
+            """
+            _write_project(root, m, {"ui.cpp": src})
+            c9 = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(c9.errors, [], c9.errors)
+            self.assertEqual(c9.stats["renderer_groups"].get("drawMenuA"), ["MenuA"])
+            self.assertEqual(c9.stats["renderer_groups"].get("drawMenuB"), ["MenuB"])
+            self.assertEqual(c9.stats["renderer_groups"].get("drawMenuC"), ["MenuC"])
+
+        # 2) check_11 handles acronyms and letter/digit splits without false positives
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["game_states"] = {
+                "exact_count": 5,
+                "source_evidence": "UI:1",
+                "entries": [
+                    {"id": 0, "name": "HUDMenu", "java_ref": "H:1", "cpp_enum": "GameState::HUDMenu", "transitions": ["UIHelp"]},
+                    {"id": 1, "name": "UIHelp", "java_ref": "U:1", "cpp_enum": "GameState::UIHelp", "transitions": ["MenuWin2"]},
+                    {"id": 2, "name": "MenuWin2", "java_ref": "W:1", "cpp_enum": "GameState::MenuWin2", "transitions": ["MenuMode2D"]},
+                    {"id": 3, "name": "MenuMode2D", "java_ref": "M:1", "cpp_enum": "GameState::MenuMode2D", "transitions": ["MenuWin3"]},
+                    {"id": 4, "name": "MenuWin3", "java_ref": "W3:1", "cpp_enum": "GameState::MenuWin3", "transitions": [], "terminal": True},
+                ],
+            }
+            _write_project(
+                root, m, {"ui.cpp": ""},
+                screenshots=["hud_menu.png", "ui_help.png", "win_2.png", "mode2d.png", "03_win_30.png"],
+            )
+            c11 = vpf.check_11_screenshot_coverage(m, root, strict=True)
+            self.assertEqual(c11.stats["missing_ui_screenshots"], ["MenuWin3"])
+
+        # 3) check_10 treats ternary trailing ':' as continuation (while ignoring labels / access specifiers)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["binary_assets_inventory"] = [
+                {"raw_path": "k0.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "keyframe"},
+                {"raw_path": "k1.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "Anim", "runtime_symbol": "deadDecl"},
+            ]
+            src = """
+            class Foo {
+            public:
+                int* deadDecl();
+                int f(bool c, int stride) {
+                    return c ? 0 :
+                        stride * keyframe();
+                }
+            };
+            """
+            _write_project(root, m, {"anim.cpp": src})
+            c10 = vpf.check_10_runtime_asset_consumption(m, root, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(len(c10.errors), 1, c10.errors)
+            self.assertIn("deadDecl", c10.errors[0])
+
 
 if __name__ == "__main__":
     unittest.main()
