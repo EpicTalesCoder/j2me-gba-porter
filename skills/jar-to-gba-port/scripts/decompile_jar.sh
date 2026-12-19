@@ -114,8 +114,7 @@ resolve_decompiler_jar() {
     for candidate in \
         "$SCRIPT_DIR/$name" \
         "${J2ME_GBA_DECOMPILERS_DIR:+${J2ME_GBA_DECOMPILERS_DIR}/$name}" \
-        "$CACHE_DIR/$name" \
-        "${HOME}/EpicTalesCoder/j2me-gba-porter/skills/jar-to-gba-port/scripts/$name"; do
+        "$CACHE_DIR/$name"; do
         if [ -n "$candidate" ] && [ -f "$candidate" ]; then
             echo "$candidate"
             return 0
@@ -124,6 +123,11 @@ resolve_decompiler_jar() {
 
     if [ "$OFFLINE" -eq 1 ]; then
         echo "[ERROR] Missing $name (--offline enabled). Place it in $SCRIPT_DIR or set J2ME_GBA_DECOMPILERS_DIR." >&2
+        return 1
+    fi
+
+    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+        echo "[ERROR] Neither sha256sum nor shasum found to verify $name; aborting download (set J2ME_GBA_DECOMPILERS_DIR)." >&2
         return 1
     fi
 
@@ -151,7 +155,12 @@ resolve_decompiler_jar() {
 
     local actual_sha
     actual_sha="$(file_sha256 "$tmp_file")"
-    if [ -n "$actual_sha" ] && [ "$actual_sha" != "$expected_sha" ]; then
+    if [ -z "$actual_sha" ]; then
+        rm -f -- "$tmp_file"
+        echo "[ERROR] Failed to compute SHA-256 for $name; aborting download (set J2ME_GBA_DECOMPILERS_DIR)." >&2
+        return 1
+    fi
+    if [ "$actual_sha" != "$expected_sha" ]; then
         rm -f -- "$tmp_file"
         echo "[ERROR] SHA-256 mismatch for $name (got $actual_sha, expected $expected_sha)" >&2
         return 1

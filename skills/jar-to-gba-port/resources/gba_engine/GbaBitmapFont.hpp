@@ -2,10 +2,8 @@
 
 #include "gba_engine/GbaGraphics.hpp"
 #include "gba_engine/GbaTypes.hpp"
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <type_traits>
 
 namespace gba_engine {
 
@@ -40,27 +38,6 @@ public:
                                    int lineAdvance = kDefaultLineHeight,
                                    int cellWidth = 0, int cellHeight = 0);
 
-    template <typename EntryT>
-    requires (!std::is_same_v<EntryT, FontGlyph> &&
-              requires(const EntryT& e) { e.codepoint; e.tileIndex; e.advanceX; e.width; })
-    static void registerGlyphTable(const EntryT* sortedTable, size_t count,
-                                   int lineAdvance = kDefaultLineHeight,
-                                   int cellWidth = 0, int cellHeight = 0) {
-        static std::array<FontGlyph, 256> s_adaptedTable{};
-        const size_t n = (sortedTable && count > 0)
-                             ? (count < s_adaptedTable.size() ? count : s_adaptedTable.size())
-                             : 0;
-        for (size_t i = 0; i < n; ++i) {
-            s_adaptedTable[i] = FontGlyph{
-                static_cast<char16_t>(sortedTable[i].codepoint),
-                static_cast<uint16_t>(sortedTable[i].tileIndex),
-                static_cast<uint8_t>(sortedTable[i].advanceX),
-                static_cast<uint8_t>(sortedTable[i].width)
-            };
-        }
-        registerGlyphTable(n > 0 ? s_adaptedTable.data() : nullptr, n, lineAdvance, cellWidth, cellHeight);
-    }
-
     /// Sprite cell size of each glyph in the font sprite_item (must be a legal Butano sprite shape, e.g. 8x16 or 8x8).
     /// Call with kGbaFontTileWidth / kGbaFontTileHeight from GbaFontGlyphs.inc.
     static void setTileSize(int cellWidth, int cellHeight);
@@ -93,6 +70,7 @@ public:
                           int x, int y, uint8_t zOrder = 0);
     static void drawAnchored(GbaGraphics& g, GbaSpriteRef fontSheet, const char16_t* str, size_t len,
                              int x, int y, int anchor, uint8_t zOrder = 0);
+    /// Note: truncates strings longer than 128 UTF-16 code units.
     static void drawUtf8(GbaGraphics& g, GbaSpriteRef fontSheet, const char* utf8,
                          int x, int y, int anchor, uint8_t zOrder = 0);
 };

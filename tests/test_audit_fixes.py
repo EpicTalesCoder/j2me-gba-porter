@@ -1,0 +1,664 @@
+#!/usr/bin/env python3
+"""Regression tests for the ponytail-audit fixes in j2me-gba-porter."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "skills" / "jar-to-gba-port" / "scripts"
+RESOURCES_DIR = REPO_ROOT / "skills" / "jar-to-gba-port" / "resources"
+
+sys.path.insert(0, str(SCRIPTS_DIR))
+sys.path.insert(0, str(RESOURCES_DIR))
+
+import prepare_gba_assets as prep  # noqa: E402
+import verify_port_fidelity as vpf  # noqa: E402
+
+
+def _make_base_manifest() -> dict:
+    return {
+        "schema_version": "1.0",
+        "game_title": "Test Game",
+        "source_type": "j2me_jar",
+        "source_file": "test.jar",
+        "original_resolution": {"width": 176, "height": 208},
+        "tick_ms": 50,
+        "playable_characters": {
+            "exact_count": 2,
+            "source_evidence": "Game.java:L10",
+            "cpp_count_symbol": "kPlayableCharacterCount",
+            "entries": [
+                {"id": 0, "name": "HeroA", "java_ref": "Game.java:L11", "cpp_ref": "src/game.cpp:kChars[0]"},
+                {"id": 1, "name": "HeroB", "java_ref": "Game.java:L12", "cpp_ref": "src/game.cpp:kChars[1]"},
+            ],
+        },
+        "game_states": {
+            "exact_count": 3,
+            "source_evidence": "Game.java:L20",
+            "entries": [
+                {
+                    "id": 0,
+                    "name": "MainMenu",
+                    "java_ref": "Game.java:L21",
+                    "cpp_enum": "GameState::MainMenu",
+                    "transitions": ["Playing"],
+                },
+                {
+                    "id": 1,
+                    "name": "Playing",
+                    "java_ref": "Game.java:L22",
+                    "cpp_enum": "GameState::Playing",
+                    "transitions": ["LevelCleared", "MainMenu"],
+                },
+                {
+                    "id": 2,
+                    "name": "LevelCleared",
+                    "java_ref": "Game.java:L23",
+                    "cpp_enum": "GameState::LevelCleared",
+                    "transitions": ["MainMenu"],
+                },
+            ],
+        },
+        "maps": {
+            "exact_count": 1,
+            "source_evidence": "Map.java:L1",
+            "parser_java_ref": "Map.java:loadMap",
+            "parser_cpp_ref": "src/game.cpp:loadMap",
+            "entries": [
+                {
+                    "id": 0,
+                    "name": "Stage1",
+                    "raw_asset": "maps/m0.blm",
+                    "width": 16,
+                    "height": 16,
+                    "spawn_count": 1,
+                    "warp_count": 0,
+                }
+            ],
+        },
+        "java_class_inventory": [
+            {"class_name": "Game", "status": "ported", "target": "src/game.cpp", "notes": "main"}
+        ],
+        "binary_assets_inventory": [
+            {
+                "raw_path": "maps/m0.blm",
+                "kind": "map",
+                "status": "parsed_at_runtime",
+                "consumer": "loadMap",
+                "runtime_symbol": "loadMap",
+            }
+        ],
+        "formulas_and_mechanics": [
+            {
+                "name": "damage",
+                "java_ref": "Game.java:L50",
+                "cpp_ref": "src/game.cpp:damage",
+                "verified_vectors": True,
+            }
+        ],
+        "save_schema": {
+            "record_stores": ["rs"],
+            "sram_slots": 1,
+            "magic": "JGB1",
+            "fields": [{"name": "score", "type": "int32"}],
+        },
+        "hardware_deviations": [],
+    }
+
+
+def _write_project(root: Path, manifest: dict, src_files: dict[str, str], raw_files: dict[str, bytes] | None = None,
+                   data_files: dict[str, bytes] | None = None, screenshots: list[str] | None = None) -> None:
+    (root / "src").mkdir(parents=True, exist_ok=True)
+    for rel, content in src_files.items():
+        p = root / "src" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    raw_root = root / "decompiled_java" / "raw_assets"
+    raw_root.mkdir(parents=True, exist_ok=True)
+    for rel, blob in (raw_files or {"maps/m0.blm": b"\x01\x02"}).items():
+        p = raw_root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(blob)
+    if data_files:
+        data_root = root / "data"
+        data_root.mkdir(parents=True, exist_ok=True)
+        for rel, blob in data_files.items():
+            (data_root / rel).write_bytes(blob)
+    if screenshots is not None:
+        shot_dir = root / "qa" / "screenshots"
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        for name in screenshots:
+            (shot_dir / name).write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 160)
+    (root / "PORT_AUDIT_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (root / "FIDELITY_REPORT.md").write_text("# Report\n- [x] Verified\n", encoding="utf-8")
+
+
+def _write_wav_with_list_chunk(path: Path, rate: int = 16000) -> None:
+    pcm = bytes([128 + (i % 16) for i in range(64)])
+    fmt = struct.pack("<HHIIHH", 1, 1, rate, rate, 1, 8)
+    info = b"INFO" + b"INAM" + struct.pack("<I", 4) + b"abc\x00"
+    chunks = (
+        b"fmt " + struct.pack("<I", len(fmt)) + fmt
+        + b"data" + struct.pack("<I", len(pcm)) + pcm
+        + b"LIST" + struct.pack("<I", len(info)) + info
+    )
+    path.write_bytes(b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks)
+
+
+class VerifyPortFidelityTests(unittest.TestCase):
+    def test_digit_separator_and_char_literal_stripping(self) -> None:
+        code = (
+            "int x = 1'000; int h = 0xFF'AA; int b = 0b1010'0101; "
+            "auto f1 = 0x1p1'0; auto f2 = 0x1.0p+1'0; auto f3 = 0x1.ab'cdp2; auto f4 = 0x.ab'cdp2; "
+            "char c = u8'a'; switch(c){case'a': float y = 1.0f; break; case'0': void* p = malloc(4); break;}\n"
+        )
+        stripped = vpf.strip_cpp_comments_and_literals(code)[0]
+        self.assertIn("0x1p1'0", stripped)
+        self.assertIn("0x1.0p+1'0", stripped)
+        self.assertIn("0x1.ab'cdp2", stripped)
+        self.assertIn("0x.ab'cdp2", stripped)
+        self.assertIn("float y", stripped)
+        self.assertIn("malloc(4)", stripped)
+        self.assertNotIn("'a'", stripped)
+        self.assertNotIn("'0'", stripped)
+
+    def test_check_7_catches_delete_try_catch_typeid_allows_eq_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = (
+                "struct Foo { Foo(const Foo&) = delete; };\n"
+                "void bad(Foo* f) { delete f; try { (void)typeid(*f); } catch (...) {} }\n"
+            )
+            _write_project(root, _make_base_manifest(), {"game.cpp": src})
+            cpp = vpf.collect_cpp_files(root)
+            res = vpf.check_7_anti_shortcut_and_gba_patterns(root, cpp, strict=True)
+            joined = "\n".join(res.errors)
+            self.assertIn("delete (heap)", joined)
+            self.assertIn("try", joined)
+            self.assertIn("catch", joined)
+            self.assertIn("typeid", joined)
+            self.assertNotIn("line 1", joined.lower())
+            self.assertFalse(any(":1:" in e for e in res.errors))
+
+    def test_check_6_catches_arbitrary_raw_asset_extensions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_project(
+                root,
+                _make_base_manifest(),
+                {"game.cpp": ""},
+                raw_files={"maps/m0.blm": b"\x01", "maps/extra.blm": b"\x02", "META-INF/MANIFEST.MF": b"M"},
+            )
+            res = vpf.check_6_binary_assets(_make_base_manifest(), root, strict=True)
+            self.assertTrue(any("maps/extra.blm" in e for e in res.errors))
+            self.assertFalse(any("META-INF/" in e for e in res.errors))
+
+    def test_checks_1_2_3_strict_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["formulas_and_mechanics"] = []
+            m["game_states"]["entries"][0]["transitions"] = ["NonExistentState"]
+            _write_project(root, m, {"game.cpp": "extern const int kPlayableCharacterCount;\n"})
+            c1, parsed = vpf.check_1_manifest_schema(root / "PORT_AUDIT_MANIFEST.json", strict=True)
+            assert parsed is not None
+            self.assertTrue(any("formulas_and_mechanics is empty" in e for e in c1.errors))
+            cpp = vpf.collect_cpp_files(root)
+            c2 = vpf.check_2_playable_characters(parsed, cpp, strict=True)
+            self.assertTrue(any("integer literal" in e or "literal" in e.lower() for e in c2.errors))
+            c3 = vpf.check_3_game_states(parsed, cpp, strict=True)
+            self.assertTrue(any("NonExistentState" in e for e in c3.errors))
+
+    def test_check_9_and_11_generic_ui_states_and_render_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            src = """
+inline constexpr int kPlayableCharacterCount = 2;
+void drawMenu();
+void renderCleared();
+void step(GameState s, bool ok) {
+    switch (s) {
+        case GameState::MainMenu:
+            if (!ok) return;
+            drawMenu();
+            break;
+        case GameState::LevelCleared:
+            renderCleared();
+            break;
+        default:
+            break;
+    }
+}
+"""
+            _write_project(root, m, {"game.cpp": src}, screenshots=["01_main_menu.png"])
+            cpp = vpf.collect_cpp_files(root)
+            c9 = vpf.check_9_ui_screen_separation(m, cpp, strict=True)
+            self.assertEqual(c9.errors, [])
+            c11 = vpf.check_11_screenshot_coverage(m, root, strict=True)
+            self.assertEqual(c11.stats["missing_ui_screenshots"], ["LevelCleared"])
+
+            # Shared renderer without ui_group fails; matching ui_group passes; is_ui=False skips screenshot.
+            src_shared = src.replace("renderCleared();", "drawMenu();")
+            (root / "src" / "game.cpp").write_text(src_shared, encoding="utf-8")
+            cpp_shared = vpf.collect_cpp_files(root)
+            c9_fail = vpf.check_9_ui_screen_separation(m, cpp_shared, strict=True)
+            self.assertTrue(c9_fail.errors)
+            m["game_states"]["entries"][0]["ui_group"] = "menu"
+            m["game_states"]["entries"][2]["ui_group"] = "menu"
+            c9_grp = vpf.check_9_ui_screen_separation(m, cpp_shared, strict=True)
+            self.assertEqual(c9_grp.errors, [])
+            m["game_states"]["entries"][2]["is_ui"] = False
+            c11_skip = vpf.check_11_screenshot_coverage(m, root, strict=True)
+            self.assertEqual(c11_skip.errors, [])
+
+            # Multi-line braced early return inside a case must not drop subsequent draw/render calls.
+            src_braced = src.replace(
+                "if (!ok) return;\n            drawMenu();",
+                "if (!ok) {\n                return;\n            }\n            drawMenu();",
+            )
+            (root / "src" / "game.cpp").write_text(src_braced, encoding="utf-8")
+            m["game_states"]["entries"][2]["is_ui"] = True
+            del m["game_states"]["entries"][0]["ui_group"]
+            del m["game_states"]["entries"][2]["ui_group"]
+            c9_braced = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(c9_braced.errors, [])
+
+            # Allman-braced case above default: must not absorb default's drawFallback() call.
+            src_allman = """
+inline constexpr int kPlayableCharacterCount = 2;
+void step(GameState s) {
+    switch (s) {
+        case GameState::MainMenu:
+        {
+            drawMenu();
+            break;
+        }
+        case GameState::LevelCleared:
+            drawMenu();
+            break;
+        default:
+            drawFallback();
+            break;
+    }
+}
+"""
+            (root / "src" / "game.cpp").write_text(src_allman, encoding="utf-8")
+            c9_allman = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertTrue(any("drawMenu" in e for e in c9_allman.errors), c9_allman.errors)
+
+            # Nested switch (with inner default:/case) inside a UI case must not reset the outer case.
+            src_nested = """
+inline constexpr int kPlayableCharacterCount = 2;
+void step(GameState s, int sub) {
+    switch (s) {
+        case GameState::MainMenu:
+            switch (sub) {
+                case 0:
+                    drawSub();
+                    break;
+                default:
+                    drawOther();
+                    break;
+            }
+            drawMenu();
+            break;
+        case GameState::LevelCleared:
+            renderCleared();
+            break;
+        default:
+            break;
+    }
+}
+"""
+            (root / "src" / "game.cpp").write_text(src_nested, encoding="utf-8")
+            c9_nested = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(c9_nested.errors, [], c9_nested.errors)
+
+            # Two-line unbraced early-return guard must not drop the following draw/render call.
+            src_unbraced = src.replace(
+                "if (!ok) return;\n            drawMenu();",
+                "if (!ok)\n                return;\n            drawMenu();",
+            )
+            (root / "src" / "game.cpp").write_text(src_unbraced, encoding="utf-8")
+            c9_unbraced = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(c9_unbraced.errors, [], c9_unbraced.errors)
+
+            # Multi-line wrapped unbraced if (...) condition followed by return; must keep case alive.
+            src_wrapped = src.replace(
+                "if (!ok) return;\n            drawMenu();",
+                "if (!ok &&\n                ready)\n                return;\n            drawMenu();",
+            )
+            (root / "src" / "game.cpp").write_text(src_wrapped, encoding="utf-8")
+            c9_wrapped = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+            self.assertEqual(c9_wrapped.errors, [], c9_wrapped.errors)
+
+            # [[likely]] / [[unlikely]] before a next-line unbraced return must keep the case alive.
+            for attr_guard in (
+                "if (ok) [[likely]]\n                return;\n            drawMenu();",
+                "if (!ok &&\n                ready) [[unlikely]]\n                return;\n            drawMenu();",
+                "if (ok)\n                [[likely]]\n                return;\n            drawMenu();",
+                "if (int x = 1; x > 0)\n                return;\n            drawMenu();",
+                "if constexpr (true)\n                return;\n            drawMenu();",
+                "if constexpr (true) return;\n            drawMenu();",
+                "if (!ok)\n#ifdef DEBUG\n                return;\n#endif\n            drawMenu();",
+                "if (!ok)\n#ifdef DEBUG\n                logAndReturn();\n#else\n                return;\n#endif\n            drawMenu();",
+            ):
+                src_attr = src.replace("if (!ok) return;\n            drawMenu();", attr_guard)
+                (root / "src" / "game.cpp").write_text(src_attr, encoding="utf-8")
+                c9_attr = vpf.check_9_ui_screen_separation(m, vpf.collect_cpp_files(root), strict=True)
+                self.assertEqual(c9_attr.errors, [], attr_guard)
+
+            # Explicit screenshot: null must fall back to auto-matching instead of looking for 'None'.
+            m["game_states"]["entries"][0]["screenshot"] = None
+            c11_null = vpf.check_11_screenshot_coverage(m, root, strict=True)
+            self.assertEqual(c11_null.stats["missing_ui_screenshots"], ["LevelCleared"])
+
+            # Explicit screenshot override must reject empty PNGs, non-PNG files, and traversal paths.
+            shot_dir = root / "qa" / "screenshots"
+            (shot_dir / "empty.png").write_bytes(b"")
+            (shot_dir / "notes.txt").write_bytes(b"x" * 200)
+            outside = root / "qa" / "outside.png"
+            outside.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 160)
+            for bad_name in ("empty.png", "notes.txt", "../outside.png"):
+                m["game_states"]["entries"][2]["screenshot"] = bad_name
+                c11_bad = vpf.check_11_screenshot_coverage(m, root, strict=True)
+                self.assertEqual(c11_bad.stats["missing_ui_screenshots"], ["LevelCleared"], bad_name)
+
+    def test_check_10_offline_embed_and_call_sites(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = _make_base_manifest()
+            m["binary_assets_inventory"].extend([
+                {"raw_path": "maps/bg.png", "kind": "bg", "status": "converted_offline", "consumer": "graphics/bg"},
+                {"raw_path": "data/p.bin", "kind": "data", "status": "converted_offline", "consumer": "graphics/p"},
+                {"raw_path": "data/k0", "kind": "data", "status": "parsed_at_runtime", "consumer": "k", "runtime_symbol": "keyframe"},
+                {"raw_path": "data/null_sym.bin", "kind": "data", "status": "parsed_at_runtime", "consumer": "n", "runtime_symbol": None},
+            ])
+            # data/bg.bin must NOT collide with converted_offline maps/bg.png; data/p.bin MUST flag.
+            src = (
+                "bool loadMap(int id);\n"
+                "bool Loader::loadMap(int id) { return id == 0; }\n"
+                "void caller(bool ok) { if (ok) loadMap(0); }\n"
+                "unsigned char* keyframe();\n"
+                "const char* const* keyframe();\n"
+                "const char* const* Loader::keyframe();\n"
+                "struct Data* const* keyframe();\n"
+                "ns::Type<A, B>* const& keyframe();\n"
+                "[[nodiscard]] const char* keyframe();\n"
+                "const char* [[gnu::unused]] keyframe();\n"
+                "template<typename T> T* keyframe();\n"
+                "bn::span<const uint8_t>::iterator* keyframe();\n"
+                "const Outer<int>::Inner* keyframe();\n"
+                "typename Foo<T>::Bar* keyframe();\n"
+                "::ns::Type* keyframe();\n"
+                "::Foo* Loader::keyframe();\n"
+                "std::array<int, sizeof(int)>* keyframe();\n"
+                "const std::pair<int, int>* Loader::keyframe();\n"
+            )
+            _write_project(root, m, {"game.cpp": src}, data_files={"bg.bin": b"\x00", "p.bin": b"\x00"})
+            cpp = vpf.collect_cpp_files(root)
+            c10 = vpf.check_10_runtime_asset_consumption(m, root, cpp, strict=True)
+            joined = "\n".join(c10.errors)
+            self.assertNotIn("maps/bg.png", joined)
+            self.assertIn("data/p.bin", joined)
+            self.assertNotIn("loadMap", joined)
+            self.assertIn("keyframe", joined)
+            self.assertNotIn("None()", joined)
+
+            # Wrapped multiplication and comparison continuation lines MUST count as calls.
+            for snippet in (
+                "int f(int base, int stride) { return base +\n    stride * keyframe(); }\nvoid c() { loadMap(0); }\n",
+                "int f(int stride) { return\n    stride * keyframe(); }\nvoid c() { loadMap(0); }\n",
+                "int f(int base, int stride) { return base +\n#ifdef EXTRA\n    stride * keyframe();\n#endif\n    0; }\nvoid c() { loadMap(0); }\n",
+                "bool f(int a, int b, int c) { bool ok =\n    a < b && c > keyframe(); return ok; }\nvoid d() { loadMap(0); }\n",
+            ):
+                (root / "src" / "game.cpp").write_text(snippet, encoding="utf-8")
+                c10_wrap = vpf.check_10_runtime_asset_consumption(m, root, vpf.collect_cpp_files(root), strict=True)
+                wrap_joined = "\n".join(c10_wrap.errors)
+                self.assertNotIn("keyframe", wrap_joined, snippet)
+                self.assertNotIn("loadMap", wrap_joined, snippet)
+
+            # Active #include "p_bin.h" must fail without data/p.bin; commented-out include must pass.
+            (root / "data" / "p.bin").unlink()
+            (root / "src" / "game.cpp").write_text(
+                '#include "p_bin.h"\n// #include "bg_png_bin.h"\nvoid caller() { loadMap(0); }\n',
+                encoding="utf-8",
+            )
+            c10_inc = vpf.check_10_runtime_asset_consumption(m, root, vpf.collect_cpp_files(root), strict=True)
+            inc_joined = "\n".join(c10_inc.errors)
+            self.assertIn("data/p.bin", inc_joined)
+            self.assertIn("include=True", inc_joined)
+            self.assertNotIn("maps/bg.png", inc_joined)
+
+            # Calls after <, [, %, ^, >, >>, co_return, comparisons, and attributes vs template decls.
+            for call_line, col in (
+                ("for (int i = 0; i < keyframe(); ++i) {", "for (int i = 0; i < "),
+                ("return data[keyframe()];", "return data["),
+                ("return a % keyframe();", "return a % "),
+                ("return a ^ keyframe();", "return a ^ "),
+                ("co_return keyframe();", "co_return "),
+                ("if (x > keyframe())", "if (x > "),
+                ("if ((a < b) > keyframe())", "if ((a < b) > "),
+                ("if (a < b & c > keyframe())", "if (a < b & c > "),
+                ("if (a < b | c > keyframe())", "if (a < b | c > "),
+                ("if (a < b ^ c > keyframe())", "if (a < b ^ c > "),
+                ("foo(a < b, c > keyframe());", "foo(a < b, c > "),
+                ("return a < b && c > keyframe();", "return a < b && c > "),
+                ("return a << 1 > keyframe();", "return a << 1 > "),
+                ("return x >> keyframe();", "return x >> "),
+                ("[[likely]] return x * keyframe();", "[[likely]] return x * "),
+                ("[[likely]] keyframe();", "[[likely]] "),
+                ("if (ok) [[likely]] keyframe();", "if (ok) [[likely]] "),
+                ("if (ok) [[unlikely]] Loader::keyframe();", "if (ok) [[unlikely]] Loader::"),
+            ):
+                self.assertTrue(vpf._is_call_site(call_line, len(col)), call_line)
+            for decl_line, col in (
+                ("bn::span<const uint8_t> keyframe();", "bn::span<const uint8_t> "),
+                ("std::vector<std::pair<int, int>> keyframe();", "std::vector<std::pair<int, int>> "),
+                ("std::function<void(int)> keyframe();", "std::function<void(int)> "),
+                ("Foo<int&&> keyframe();", "Foo<int&&> "),
+                ("Foo<sizeof(int) == 4> keyframe();", "Foo<sizeof(int) == 4> "),
+                ("template<typename T, bool B = (sizeof(T) > 4)> Foo<T> keyframe();", "template<typename T, bool B = (sizeof(T) > 4)> Foo<T> "),
+                ("[[nodiscard]] int keyframe();", "[[nodiscard]] int "),
+            ):
+                self.assertFalse(vpf._is_call_site(decl_line, len(col)), decl_line)
+
+            # Declaration-only loadMap with no call site MUST fail.
+            (root / "src" / "game.cpp").write_text("bool loadMap(int id);\n", encoding="utf-8")
+            c10_dead = vpf.check_10_runtime_asset_consumption(m, root, vpf.collect_cpp_files(root), strict=True)
+            self.assertTrue(any("loadMap" in e for e in c10_dead.errors))
+
+
+class AssetAndFontToolTests(unittest.TestCase):
+    def test_sprite_sheet_scaling_preserves_all_frames(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            sheet = Image.new("RGBA", (30, 10), (0, 0, 0, 0))
+            sheet.paste((255, 0, 0, 255), (0, 0, 10, 10))
+            sheet.paste((0, 255, 0, 255), (10, 0, 20, 10))
+            sheet.paste((0, 0, 255, 255), (20, 0, 30, 10))
+            bmp = t / "s.bmp"
+            meta_p = t / "s.json"
+            cw, ch, kind, _ = prep.convert_image_to_gba(
+                sheet, bmp, meta_p, asset_type="sprite", bpp=4, scale=0.75, crop_max=None, frame=(10, 10), dither=False
+            )
+            self.assertEqual(kind, "sprite")
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            self.assertEqual(meta["height"], 8)
+            self.assertEqual((cw, ch), (8, 24))
+
+            # auto classification must inspect scaled dimensions, not original dimensions.
+            icon_80 = Image.new("RGBA", (80, 80), (255, 0, 0, 255))
+            _, _, kind_down, _ = prep.convert_image_to_gba(
+                icon_80, t / "down.bmp", t / "down.json", asset_type="auto", bpp=4, scale=0.5, crop_max=None, frame=None, dither=False
+            )
+            self.assertEqual(kind_down, "sprite")
+            spr_48 = Image.new("RGBA", (48, 48), (0, 255, 0, 255))
+            _, _, kind_up, _ = prep.convert_image_to_gba(
+                spr_48, t / "up.bmp", t / "up.json", asset_type="auto", bpp=4, scale=1.5, crop_max=None, frame=None, dither=False
+            )
+            self.assertEqual(kind_up, "regular_bg")
+
+    def test_wav_python_strips_metadata_and_prefers_external(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            src = t / "in.wav"
+            dst = t / "out.wav"
+            _write_wav_with_list_chunk(src, 16000)
+            status = prep.convert_wav_python(src, dst, 16000)
+            self.assertEqual(status, "copied-clean")
+            self.assertNotIn(b"LIST", dst.read_bytes())
+            with wave.open(str(dst), "rb") as wf:
+                self.assertEqual((wf.getnchannels(), wf.getsampwidth(), wf.getframerate()), (1, 1, 16000))
+
+            with mock.patch.object(prep, "convert_with_external", return_value="converted-ffmpeg") as mocked:
+                got = prep.convert_audio_file(src, dst, 16000, midi_to_wav=False)
+                self.assertEqual(got, "converted-ffmpeg")
+                mocked.assert_called_once()
+
+            if shutil.which("ffmpeg"):
+                in_place = t / "inplace.wav"
+                _write_wav_with_list_chunk(in_place, 16000)
+                in_place.chmod(0o644)
+                status_ip = prep.convert_with_external(in_place, in_place, 16000)
+                self.assertEqual(status_ip, "converted-ffmpeg")
+                self.assertNotIn(b"LIST", in_place.read_bytes())
+                self.assertEqual(in_place.stat().st_mode & 0o777, 0o644)
+
+                empty_wav = t / "empty.wav"
+                with wave.open(str(empty_wav), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(1)
+                    wf.setframerate(16000)
+                    wf.writeframes(b"")
+                with self.assertRaises(ValueError):
+                    prep.convert_with_external(empty_wav, t / "empty_out.wav", 16000)
+                self.assertFalse((t / "empty_out.wav").exists())
+
+    def test_gen_vn_font_extra_chars_and_both_compile_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            res = subprocess.run(
+                [sys.executable, str(RESOURCES_DIR / "gen_vn_font_gba.py"), "--project-dir", str(proj), "--extra-chars", "–´"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            inc = proj / "src" / "gba_engine" / "GbaFontGlyphs.inc"
+            text = inc.read_text(encoding="utf-8")
+            self.assertIn("0x2013u", text)
+            self.assertIn("0x00B4u", text)
+
+            # Copy kit headers so non-standalone mode compiles against GbaBitmapFont.hpp.
+            shutil.copytree(RESOURCES_DIR / "gba_engine", proj / "src" / "gba_engine", dirs_exist_ok=True)
+            shutil.copytree(RESOURCES_DIR / "gba_platform", proj / "src" / "gba_platform", dirs_exist_ok=True)
+            standalone_cpp = proj / "standalone.cpp"
+            standalone_cpp.write_text('#define GBA_FONT_GLYPHS_STANDALONE\n#include "gba_engine/GbaFontGlyphs.inc"\nint main(){return findGbaFontGlyph(u\'A\')!=nullptr?0:1;}\n', encoding="utf-8")
+            integrated_cpp = proj / "integrated.cpp"
+            integrated_cpp.write_text('#include "gba_engine/GbaBitmapFont.hpp"\n#include "gba_engine/GbaFontGlyphs.inc"\nint main(){return findGbaFontGlyph(0x00C0)!=nullptr?0:1;}\n', encoding="utf-8")
+
+            integrated_srcs = [
+                str(proj / "src" / "gba_engine" / "GbaBitmapFont.cpp"),
+                str(proj / "src" / "gba_engine" / "GbaGraphics.cpp"),
+                str(proj / "src" / "gba_platform" / "GbaPlatform.cpp"),
+            ]
+            for src_cpp, extra in ((standalone_cpp, []), (integrated_cpp, integrated_srcs)):
+                out_bin = proj / src_cpp.stem
+                cmd = ["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-DHOST_QA_TEST", f"-I{proj / 'src'}", str(src_cpp), *extra, "-o", str(out_bin)]
+                cp = subprocess.run(cmd, capture_output=True, text=True)
+                self.assertEqual(cp.returncode, 0, cp.stderr)
+                rp = subprocess.run([str(out_bin)], capture_output=True, text=True)
+                self.assertEqual(rp.returncode, 0)
+
+    def test_decompile_jar_fails_closed_without_sha_tool(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_bin = t / "bin"
+            fake_bin.mkdir()
+            for tool in ("bash", "dirname", "basename", "mkdir", "mktemp", "rm", "mv", "pwd", "unzip", "java", "awk"):
+                found = shutil.which(tool)
+                if found:
+                    (fake_bin / tool).symlink_to(found)
+            # Fake curl writes dummy jar content without providing sha256sum or shasum.
+            curl_stub = fake_bin / "curl"
+            curl_stub.write_text("#!/usr/bin/env bash\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"-o\" ]; then printf 'x' > \"$2\"; exit 0; fi; shift; done\nexit 1\n", encoding="utf-8")
+            curl_stub.chmod(0o755)
+            jar = t / "dummy.jar"
+            jar.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            env = {
+                "PATH": str(fake_bin),
+                "HOME": str(t / "home"),
+                "XDG_CACHE_HOME": str(t / "cache"),
+            }
+            scripts_tmp = t / "scripts"
+            scripts_tmp.mkdir()
+            script_copy = scripts_tmp / "decompile_jar.sh"
+            shutil.copy2(SCRIPTS_DIR / "decompile_jar.sh", script_copy)
+            res = subprocess.run(
+                [str(fake_bin / "bash"), str(script_copy), str(jar), str(t / "out")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("Neither sha256sum nor shasum", res.stderr)
+
+    def test_check_rom_hygiene_nm_failure_and_conversion_symbols(self) -> None:
+        script = (SCRIPTS_DIR / "build_and_verify_gba.sh").read_text(encoding="utf-8")
+        start = script.index("check_rom_hygiene() {")
+        end = script.index("\nif [ \"$MODE\" = \"check_only\" ]", start)
+        func_src = script[start:end]
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            elf = t / "game.elf"
+            elf.write_bytes(b"ELF")
+            # 1) nm exits non-zero -> must warn, NOT print PASSED.
+            harness_fail = (
+                "set -euo pipefail\n"
+                "tc_run() { bash -c \"$1\"; }\n"
+                + func_src
+                + f'\ncheck_rom_hygiene "{elf}" ""\n'
+            )
+            fake_bin = t / "bin"
+            fake_bin.mkdir()
+            nm_fail = fake_bin / "arm-none-eabi-nm"
+            nm_fail.write_text("#!/usr/bin/env bash\necho 'bad elf' >&2\nexit 1\n", encoding="utf-8")
+            nm_fail.chmod(0o755)
+            env = {**dict(PATH=f"{fake_bin}:/usr/bin:/bin")}
+            r1 = subprocess.run(["bash", "-c", harness_fail], env=env, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0)
+            self.assertIn("unavailable or failed", r1.stderr)
+            self.assertNotIn("PASSED", r1.stdout)
+
+            # 2) Standard soft-float helpers emitted by nm -> must FAIL with exit 1.
+            for sym in ("__aeabi_i2f", "__aeabi_frsub", "__aeabi_cfcmpeq", "__aeabi_fneg", "__aeabi_h2f"):
+                nm_fail.write_text(f"#!/usr/bin/env bash\necho '08001234 T {sym}'\n", encoding="utf-8")
+                nm_fail.chmod(0o755)
+                r2 = subprocess.run(["bash", "-c", harness_fail], env=env, capture_output=True, text=True)
+                self.assertEqual(r2.returncode, 1, sym)
+                self.assertIn(sym, r2.stderr)
+
+            # 3) Integer/memory EABI helpers -> must PASS cleanly.
+            nm_fail.write_text("#!/usr/bin/env bash\nprintf '08001234 T __aeabi_idiv\\n08001240 T __aeabi_memcpy\\n'\n", encoding="utf-8")
+            nm_fail.chmod(0o755)
+            r3 = subprocess.run(["bash", "-c", harness_fail], env=env, capture_output=True, text=True)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertIn("Soft-float check PASSED", r3.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

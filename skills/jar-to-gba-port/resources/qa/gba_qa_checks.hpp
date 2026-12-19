@@ -561,6 +561,46 @@ inline void verifyInputAndQuickWheel(QaRunner& qa) {
         }
     }
     GBA_QA_CHECK(qa, sawStarPress && sawStarRelease);
+
+    // State transition with buttons held (A + L + RIGHT) must suppress edges, repeat, and Quick-Wheel
+    RawGbaButtons held{};
+    held.a = true;
+    held.l = true;
+    held.right = true;
+    GbaInput::update(held);
+    GbaInput::resetAllState();
+    GbaInput::poll();
+    GBA_QA_CHECK(qa, !GbaInput::isQuickWheelOpen());
+    GBA_QA_CHECK(qa, GbaInput::queuedEventCount() == 0);
+    GBA_QA_CHECK(qa, !GbaInput::justPressedButton(GbaButton::A));
+    GBA_QA_CHECK(qa, !GbaInput::isButtonRepeated(GbaButton::A));
+    GBA_QA_CHECK(qa, !GbaInput::isJ2meKeyHeld(gba_engine::J2ME_KEY_FIRE));
+    GBA_QA_CHECK(qa, !GbaInput::isJ2meKeyHeld(gba_engine::J2ME_KEY_RIGHT));
+
+    // Releasing L while keeping RIGHT held, then pressing+releasing L must not emit Radial8 East
+    RawGbaButtons holdRight{};
+    holdRight.right = true;
+    GbaInput::update(holdRight);
+    RawGbaButtons holdRightAndL{};
+    holdRightAndL.right = true;
+    holdRightAndL.l = true;
+    GbaInput::update(holdRightAndL);
+    GbaInput::update(holdRight);
+    GBA_QA_CHECK(qa, GbaInput::queuedEventCount() == 0);
+
+    // Releasing then re-pressing A must emit a clean new press
+    GbaInput::update(RawGbaButtons{});
+    RawGbaButtons pressA{};
+    pressA.a = true;
+    GbaInput::update(pressA);
+    GBA_QA_CHECK(qa, GbaInput::justPressedButton(GbaButton::A));
+    GBA_QA_CHECK(qa, GbaInput::isJ2meKeyHeld(gba_engine::J2ME_KEY_FIRE));
+    // Re-init with a button held must clear stale host g_lastRaw/g_currBtn
+    GbaInput::init();
+    GbaInput::poll();
+    GBA_QA_CHECK(qa, !GbaInput::isButtonHeld(GbaButton::A));
+    GBA_QA_CHECK(qa, !GbaInput::isJ2meKeyHeld(gba_engine::J2ME_KEY_FIRE));
+    GbaInput::update(RawGbaButtons{});
 }
 
 inline void verifySramSaveAndCorruption(QaRunner& qa) {
@@ -681,17 +721,11 @@ inline void verifyVietnameseBitmapFont(QaRunner& qa) {
         GBA_QA_CHECK(qa, lines[i].pixelWidth <= 30);
     }
 
-    // Verify registerGlyphTable compatibility with gen_vn_font_gba.py FontGlyph + legacy struct + custom tile size
-    struct MockGenGlyph {
-        uint16_t codepoint;
-        uint16_t tileIndex;
-        uint8_t advanceX;
-        uint8_t width;
-    };
-    static constexpr MockGenGlyph kCompactTable[3] = {
-        { 0x003Fu, 0u, 6u, 5u }, // '?'
-        { 0x0111u, 1u, 6u, 6u }, // 'đ'
-        { 0x1EBFu, 2u, 6u, 6u }  // 'ế'
+    // Verify registerGlyphTable compatibility with FontGlyph + custom tile size + uppercase folding
+    static constexpr FontGlyph kCompactTable[3] = {
+        { u'?', 0u, 6u, 5u },
+        { u'\u0111', 1u, 6u, 6u }, // 'đ'
+        { u'\u1EBF', 2u, 6u, 6u }  // 'ế'
     };
     GbaBitmapFont::registerGlyphTable(kCompactTable, 3, 10, 8, 8);
     GBA_QA_CHECK(qa, GbaBitmapFont::glyphCount() == 3);
@@ -750,16 +784,40 @@ inline void verifyGbaGraphicsAndOamBudget(QaRunner& qa) {
 
 inline void verifyAudioState(QaRunner& qa) {
     using gba_platform::GbaAudio;
-    GBA_QA_CHECK(qa, GbaAudio::init());
+    using gba_platform::GbaAudioBank;
+    using gba_platform::GbaMusicRef;
+    using gba_platform::GbaSoundRef;
+
+    static const int kDummyMusic = 0;
+    static const int kDummySfx = 0;
+    static const GbaMusicRef kBgm[3] = {&kDummyMusic, nullptr, &kDummyMusic};
+    static const GbaSoundRef kSfx[6] = {&kDummySfx, nullptr, &kDummySfx, &kDummySfx, &kDummySfx, &kDummySfx};
+    static const GbaAudioBank kBank{kBgm, 3, kSfx, 6};
+
+    // Unregistered bank must reject playback without fabricating active state
+    GBA_QA_CHECK(qa, GbaAudio::init(nullptr));
+    GbaAudio::playBgm(0, -1);
+    GBA_QA_CHECK(qa, !GbaAudio::isPlaying() && GbaAudio::currentTrack() == -1);
+    GbaAudio::playSfx(0);
+    GBA_QA_CHECK(qa, GbaAudio::lastSfxPlayed() == -1);
+
+    GBA_QA_CHECK(qa, GbaAudio::init(&kBank));
     GbaAudio::setVolumeLevel(4);
     GBA_QA_CHECK(qa, GbaAudio::getVolumeLevel() == 4);
     GbaAudio::playBgm(2, -1);
     GBA_QA_CHECK(qa, GbaAudio::isPlaying() && !GbaAudio::isPaused() && GbaAudio::currentTrack() == 2);
+    // Out-of-range and null entries must NOT overwrite active playback state
+    GbaAudio::playBgm(99, -1);
+    GbaAudio::playBgm(1, -1);
+    GBA_QA_CHECK(qa, GbaAudio::isPlaying() && GbaAudio::currentTrack() == 2);
     GbaAudio::pauseAll();
     GBA_QA_CHECK(qa, GbaAudio::isPaused());
     GbaAudio::resumeAll();
     GBA_QA_CHECK(qa, !GbaAudio::isPaused());
     GbaAudio::playSfx(5);
+    GBA_QA_CHECK(qa, GbaAudio::lastSfxPlayed() == 5);
+    GbaAudio::playSfx(99);
+    GbaAudio::playSfx(1);
     GBA_QA_CHECK(qa, GbaAudio::lastSfxPlayed() == 5);
     GbaAudio::stopBgm();
     GBA_QA_CHECK(qa, !GbaAudio::isPlaying() && GbaAudio::currentTrack() == -1);

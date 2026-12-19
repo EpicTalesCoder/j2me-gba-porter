@@ -25,6 +25,7 @@ RUN_EMU=1
 SMOKE_FRAMES=120
 PROJ_DIR=""
 TEST_FILES=()
+EXTRA_SUPPORT_SRCS=()
 
 usage() {
     cat <<'EOF'
@@ -33,6 +34,7 @@ Usage: build_and_verify_gba.sh [options] [project_dir] [test_cpp ...]
 Options:
   --host-tests         Run host C++20 unit QA tests (-DHOST_QA_TEST) only; no devkitARM/Butano needed
   --with-host-tests    Run host QA tests first, then build and verify the GBA ROM
+  --support <cpp>      Extra C++ source file linked into every host QA test (e.g. src/game/MapLoader.cpp). Repeatable
   --fidelity-gate      Run verify_port_fidelity.py --strict on project_dir and fail on any 1:1 violation
   --check-only         Check toolchain/Butano and budget-check an already built ELF/GBA (no build)
   --docker[=IMAGE]     Run make/arm-none-eabi-size inside a devkitARM docker image
@@ -68,6 +70,10 @@ while [ $# -gt 0 ]; do
         -h|--help) usage; exit 0 ;;
         --host-tests) MODE="host_only"; shift ;;
         --with-host-tests) WITH_HOST_TESTS=1; shift ;;
+        --support)
+            [ $# -ge 2 ] || { echo "[ERROR] --support needs a file path" >&2; exit 1; }
+            EXTRA_SUPPORT_SRCS+=("$2"); shift 2 ;;
+        --support=*) EXTRA_SUPPORT_SRCS+=("${1#--support=}"); shift ;;
         --fidelity-gate) FIDELITY_GATE=1; shift ;;
         --check-only) MODE="check_only"; shift ;;
         --docker) USE_DOCKER=1; shift ;;
@@ -96,11 +102,18 @@ case "$SMOKE_FRAMES" in
 esac
 [ "$SMOKE_FRAMES" -ge 1 ] || SMOKE_FRAMES=1
 
-# Resolve test file paths before changing directory.
+# Resolve file paths before changing directory.
 if [ ${#TEST_FILES[@]} -gt 0 ]; then
     for i in "${!TEST_FILES[@]}"; do
         if [ -f "${TEST_FILES[$i]}" ]; then
-            TEST_FILES[$i]="$(cd "$(dirname "${TEST_FILES[$i]}")" && pwd -P)/$(basename "${TEST_FILES[$i]}")"
+            TEST_FILES[$i]="$(cd "$(dirname -- "${TEST_FILES[$i]}")" && pwd -P)/$(basename -- "${TEST_FILES[$i]}")"
+        fi
+    done
+fi
+if [ ${#EXTRA_SUPPORT_SRCS[@]} -gt 0 ]; then
+    for i in "${!EXTRA_SUPPORT_SRCS[@]}"; do
+        if [ -f "${EXTRA_SUPPORT_SRCS[$i]}" ]; then
+            EXTRA_SUPPORT_SRCS[$i]="$(cd "$(dirname -- "${EXTRA_SUPPORT_SRCS[$i]}")" && pwd -P)/$(basename -- "${EXTRA_SUPPORT_SRCS[$i]}")"
         fi
     done
 fi
@@ -295,6 +308,13 @@ run_host_tests() {
                 support_srcs+=("$s")
             done < <(find "$dir" -maxdepth 2 -type f -name "*.cpp" ! -name "main.cpp" | sort)
         fi
+    done
+    for s in ${EXTRA_SUPPORT_SRCS[@]+"${EXTRA_SUPPORT_SRCS[@]}"}; do
+        if [ ! -f "$s" ]; then
+            echo "[ERROR] --support file not found: $s" >&2
+            return 1
+        fi
+        support_srcs+=("$s")
     done
 
     local inc_flags=(-I. -Isrc)
@@ -692,11 +712,39 @@ locate_outputs() {
     if [ ! -f "$GBA_FILE" ]; then GBA_FILE="$(newest_output gba)"; fi
 }
 
+check_rom_hygiene() {
+    local elf_file="$1"
+    local gba_file="$2"
+    local elf_q nm_raw="" nm_out=""
+    elf_q="$(printf '%q' "$elf_file")"
+    if nm_raw="$(tc_run "if ! command -v arm-none-eabi-nm >/dev/null 2>&1; then exit 127; fi; arm-none-eabi-nm $elf_q")"; then
+        nm_out="$(printf '%s\n' "$nm_raw" | grep -E '__aeabi_(c?[fd](add|sub|rsub|mul|div|cmp|rcmp|neg|2)|u?[ilh]2[fd])' || [ $? -eq 1 ])"
+        if [ -n "$nm_out" ]; then
+            echo "[FAIL] Soft-float helper symbols found in $elf_file (replace float/double with bn::fixed/FixedQ12):" >&2
+            printf '%s\n' "$nm_out" >&2
+            return 1
+        fi
+        echo "Soft-float check PASSED (0 __aeabi_f*/__aeabi_d* symbols)."
+    else
+        echo "[WARN] arm-none-eabi-nm unavailable or failed; soft-float check skipped." >&2
+    fi
+    if [ -n "$gba_file" ] && [ -f "$gba_file" ]; then
+        local sram_tag=""
+        sram_tag="$(grep -ao 'SRAM_V[0-9]*' "$gba_file" | head -n1 || true)"
+        if [ -n "$sram_tag" ]; then
+            echo "SRAM save tag: $sram_tag"
+        else
+            echo "[WARN] No SRAM_V* save signature found in $gba_file." >&2
+        fi
+    fi
+}
+
 if [ "$MODE" = "check_only" ]; then
     echo "=== Check-Only Mode: Toolchain Verified ==="
     locate_outputs
     if [ -n "$ELF_FILE" ] && [ -f "$ELF_FILE" ]; then
         enforce_gba_budgets "$ELF_FILE" "$GBA_FILE"
+        check_rom_hygiene "$ELF_FILE" "$GBA_FILE"
     else
         echo "[INFO] No built .elf found yet; environment & tools are ready."
     fi
@@ -733,6 +781,7 @@ echo "ROM: $GBA_FILE"
 
 echo "=== [2/3] Enforcing GBA Hardware Memory Budgets ==="
 enforce_gba_budgets "$ELF_FILE" "$GBA_FILE"
+check_rom_hygiene "$ELF_FILE" "$GBA_FILE"
 
 echo "=== [3/3] Emulator Smoke Verification ==="
 if [ "$RUN_EMU" -eq 1 ]; then

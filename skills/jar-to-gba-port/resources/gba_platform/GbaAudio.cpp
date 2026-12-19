@@ -49,7 +49,8 @@ void GbaAudio::registerBank(const GbaAudioBank* bank) {
 }
 
 void GbaAudio::playBgm(int trackId, int loopCount) {
-    if (!g_initialized || trackId < 0) {
+    if (!g_initialized || trackId < 0 || !g_bank || !g_bank->bgmTracks ||
+        static_cast<size_t>(trackId) >= g_bank->bgmCount || !g_bank->bgmTracks[trackId]) {
         return;
     }
     g_currentTrack = trackId;
@@ -57,15 +58,11 @@ void GbaAudio::playBgm(int trackId, int loopCount) {
     g_paused = false;
 
 #if defined(GBA_TARGET)
-    if (g_bank && g_bank->bgmTracks && static_cast<size_t>(trackId) < g_bank->bgmCount) {
-        const bn::music_item* item = g_bank->bgmTracks[trackId];
-        if (item) {
-            // J2ME Player.setLoopCount: -1 = forever, 1 = play once (default), N > 1 = N times.
-            // Butano music only supports once/forever, so N > 1 is approximated as forever.
-            const bool loop = loopCount < 0 || loopCount > 1;
-            item->play(volumeQ12().toBnFixed(), loop);
-        }
-    }
+    const bn::music_item* item = g_bank->bgmTracks[trackId];
+    // J2ME Player.setLoopCount: -1 = forever, 1 = play once (default), N > 1 = N times.
+    // Butano music only supports once/forever, so N > 1 is approximated as forever.
+    const bool loop = loopCount < 0 || loopCount > 1;
+    item->play(volumeQ12().toBnFixed(), loop);
 #else
     (void)loopCount;
 #endif
@@ -107,17 +104,14 @@ void GbaAudio::resumeAll() {
 }
 
 void GbaAudio::playSfx(int sfxId) {
-    if (!g_initialized || sfxId < 0 || g_volumeLevel == 0) {
+    if (!g_initialized || sfxId < 0 || g_volumeLevel == 0 || !g_bank || !g_bank->sfxClips ||
+        static_cast<size_t>(sfxId) >= g_bank->sfxCount || !g_bank->sfxClips[sfxId]) {
         return;
     }
     g_lastSfx = sfxId;
 #if defined(GBA_TARGET)
-    if (g_bank && g_bank->sfxClips && static_cast<size_t>(sfxId) < g_bank->sfxCount) {
-        const bn::sound_item* item = g_bank->sfxClips[sfxId];
-        if (item) {
-            item->play(volumeQ12().toBnFixed());
-        }
-    }
+    const bn::sound_item* item = g_bank->sfxClips[sfxId];
+    item->play(volumeQ12().toBnFixed());
 #endif
 }
 

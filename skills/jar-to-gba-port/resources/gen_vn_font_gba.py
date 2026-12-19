@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import struct
 import sys
 import unicodedata
 from pathlib import Path
@@ -48,6 +47,9 @@ except ImportError:
     ImageDraw = None  # type: ignore[assignment]
     ImageFont = None  # type: ignore[assignment]
     HAS_PIL = False
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from prepare_gba_assets import write_indexed_bmp  # noqa: E402
 
 TRANS_RGB = (255, 0, 255)  # #FF00FF transparent index 0
 
@@ -91,57 +93,20 @@ def build_uppercase_fallback_map() -> list[tuple[int, int]]:
     return pairs
 
 
-def build_charset(include_uppercase_accents: bool) -> list[int]:
+def build_charset(include_uppercase_accents: bool, extra_chars: str = "") -> list[int]:
     cps = list(range(0x0020, 0x007F))  # Printable ASCII
     for ch in VIETNAMESE_LOWER:
         cps.append(ord(ch))
     if include_uppercase_accents:
         for ch in VIETNAMESE_UPPER:
             cps.append(ord(ch))
+    for ch in extra_chars:
+        cp = ord(ch)
+        if cp > 0xFFFF:
+            raise ValueError(f"Extra character U+{cp:04X} exceeds 16-bit char16_t glyph table")
+        if cp >= 0x20:
+            cps.append(cp)
     return sorted(set(cps))
-
-
-def write_4bpp_bmp(path: Path, width: int, height: int, indices: list[int], palette: list[tuple[int, int, int]]) -> None:
-    pal_padded = list(palette[:16])
-    while len(pal_padded) < 16:
-        pal_padded.append((0, 0, 0))
-
-    color_table = bytearray()
-    for r, g, b in pal_padded:
-        color_table.extend((b & 0xFF, g & 0xFF, r & 0xFF, 0))
-
-    row_raw = (width + 1) // 2
-    row_stride = (row_raw + 3) & ~3
-    pad_len = row_stride - row_raw
-
-    pixel_data = bytearray()
-    for y in range(height - 1, -1, -1):
-        row_start = y * width
-        for x in range(0, width, 2):
-            hi = indices[row_start + x] & 0x0F
-            lo = (indices[row_start + x + 1] & 0x0F) if (x + 1 < width) else 0
-            pixel_data.append((hi << 4) | lo)
-        if pad_len:
-            pixel_data.extend(b"\x00" * pad_len)
-
-    header_size = 14 + 40 + len(color_table)
-    file_size = header_size + len(pixel_data)
-    file_hdr = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, header_size)
-    info_hdr = struct.pack(
-        "<IiiHHIIiiII",
-        40,
-        width,
-        height,
-        1,
-        4,
-        0,
-        len(pixel_data),
-        2835,
-        2835,
-        16,
-        16,
-    )
-    path.write_bytes(file_hdr + info_hdr + color_table + pixel_data)
 
 
 def glyph_vertical_extent(font: "ImageFont.FreeTypeFont", charset: list[int]) -> tuple[int, int]:
@@ -256,12 +221,11 @@ def format_glyph_inc(
         "    std::uint8_t glyphWidth = 6;",
         "};",
         "} // namespace gba_engine",
-        "#endif",
-        "",
         "struct GbaGlyphFallback {",
         "    char16_t codepoint;",
         "    char16_t fallbackCodepoint;",
         "};",
+        "#endif",
         "",
         f"static constexpr int kGbaFontTileWidth = {tile_w};",
         f"static constexpr int kGbaFontTileHeight = {tile_h};",
@@ -289,7 +253,9 @@ def format_glyph_inc(
     lines.append("};")
     lines.append("static_assert(sizeof(kGbaFontGlyphs) / sizeof(kGbaFontGlyphs[0]) == kGbaFontGlyphCount);")
     lines.append("")
-    lines.append("// Uppercase Vietnamese -> lowercase precomposed (tone marks kept), mirrors GbaBitmapFont::vietnameseFallback.")
+    lines.append("// Uppercase Vietnamese -> lowercase precomposed (tone marks kept).")
+    lines.append("// Outside standalone mode, reuse GbaBitmapFont::vietnameseFallback() instead of duplicating the table.")
+    lines.append("#ifdef GBA_FONT_GLYPHS_STANDALONE")
     lines.append(f"static constexpr std::size_t kGbaFontFallbackCount = {len(fallback_map)}u;")
     lines.append("static constexpr GbaGlyphFallback kGbaFontUppercaseFallback[] = {")
     for cp, fb in fallback_map:
@@ -315,6 +281,7 @@ def format_glyph_inc(
             "    }",
             "    return cp;",
             "}",
+            "#endif",
             "",
             "static constexpr const gba_engine::FontGlyph* findGbaFontGlyphExact(char16_t cp) {",
             "    std::size_t lo = 0;",
@@ -334,11 +301,15 @@ def format_glyph_inc(
             "    return nullptr;",
             "}",
             "",
-            "static constexpr const gba_engine::FontGlyph* findGbaFontGlyph(char16_t cp) {",
+            "static inline const gba_engine::FontGlyph* findGbaFontGlyph(char16_t cp) {",
             "    if (const gba_engine::FontGlyph* direct = findGbaFontGlyphExact(cp)) {",
             "        return direct;",
             "    }",
+            "#ifdef GBA_FONT_GLYPHS_STANDALONE",
             "    const char16_t folded = foldVietnameseUppercase(cp);",
+            "#else",
+            "    const char16_t folded = gba_engine::GbaBitmapFont::vietnameseFallback(cp);",
+            "#endif",
             "    if (folded != cp) {",
             "        if (const gba_engine::FontGlyph* fb = findGbaFontGlyphExact(folded)) {",
             "            return fb;",
@@ -377,6 +348,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                    help="Add 1px dark drop-shadow (palette index 3) for readability over bright backgrounds")
     p.add_argument("--no-uppercase-accents", action="store_true",
                    help="Omit the 67 precomposed uppercase Vietnamese glyphs (runtime falls back to the lowercase form)")
+    p.add_argument("--extra-chars", default="",
+                   help="Additional BMP Unicode characters to bake into the font atlas (e.g. '–´©…')")
     p.add_argument("--out-bmp", default=None, help="Output 4bpp BMP path (default: <project-dir>/graphics/vn_font.bmp)")
     p.add_argument("--out-json", default=None, help="Output Butano JSON path (default: <out-bmp> with .json)")
     p.add_argument("--out-inc", default=None,
@@ -413,7 +386,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
 
     include_upper = not args.no_uppercase_accents
-    charset = build_charset(include_upper)
+    try:
+        charset = build_charset(include_upper, args.extra_chars)
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
     fallback_map = build_uppercase_fallback_map()
     bytes_per_tile = (args.tile_width * args.tile_height) // 2
     total_rom_bytes = len(charset) * bytes_per_tile
@@ -489,7 +466,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     out_bmp.parent.mkdir(parents=True, exist_ok=True)
     out_inc.parent.mkdir(parents=True, exist_ok=True)
 
-    write_4bpp_bmp(out_bmp, atlas_w, atlas_h, atlas_indices, palette)
+    write_indexed_bmp(out_bmp, atlas_w, atlas_h, atlas_indices, palette, 4)
 
     json_meta = {
         "type": "sprite",
