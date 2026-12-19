@@ -113,13 +113,27 @@ resolve_decompiler_jar() {
 
     for candidate in \
         "$SCRIPT_DIR/$name" \
-        "${J2ME_GBA_DECOMPILERS_DIR:+${J2ME_GBA_DECOMPILERS_DIR}/$name}" \
-        "$CACHE_DIR/$name"; do
+        "${J2ME_GBA_DECOMPILERS_DIR:+${J2ME_GBA_DECOMPILERS_DIR}/$name}"; do
         if [ -n "$candidate" ] && [ -f "$candidate" ]; then
             echo "$candidate"
             return 0
         fi
     done
+
+    if [ -f "$CACHE_DIR/$name" ]; then
+        local cached_sha
+        cached_sha="$(file_sha256 "$CACHE_DIR/$name")"
+        if [ -z "$cached_sha" ]; then
+            echo "[ERROR] Cannot verify cached $CACHE_DIR/$name (missing sha256sum/shasum); set J2ME_GBA_DECOMPILERS_DIR." >&2
+            return 1
+        fi
+        if [ "$cached_sha" = "$expected_sha" ]; then
+            echo "$CACHE_DIR/$name"
+            return 0
+        fi
+        echo "[WARN] SHA-256 mismatch on cached $CACHE_DIR/$name (got $cached_sha, expected $expected_sha); discarding." >&2
+        rm -f -- "$CACHE_DIR/$name"
+    fi
 
     if [ "$OFFLINE" -eq 1 ]; then
         echo "[ERROR] Missing $name (--offline enabled). Place it in $SCRIPT_DIR or set J2ME_GBA_DECOMPILERS_DIR." >&2
@@ -170,7 +184,19 @@ resolve_decompiler_jar() {
     return 0
 }
 
-VINEFLOWER_JAR="$(resolve_decompiler_jar "$VINEFLOWER_NAME" "$VINEFLOWER_URL" "$VINEFLOWER_SHA256")" || exit 1
+# Vineflower 1.12 requires a Java 17+ runtime; CFR runs on Java 6+.
+JAVA_MAJOR="$(java -version 2>&1 | awk -F'"' '/version/ { split($2, v, "."); print (v[1] == "1") ? v[2] : v[1]; exit }')"
+JAVA_MAJOR="${JAVA_MAJOR%%[!0-9]*}"
+RUN_VINEFLOWER=1
+if [ -n "$JAVA_MAJOR" ] && [ "$JAVA_MAJOR" -lt 17 ]; then
+    echo "[WARN] Java $JAVA_MAJOR detected; Vineflower 1.12.0 needs Java 17+. Skipping Vineflower (CFR only)." >&2
+    RUN_VINEFLOWER=0
+fi
+
+VINEFLOWER_JAR=""
+if [ "$RUN_VINEFLOWER" -eq 1 ]; then
+    VINEFLOWER_JAR="$(resolve_decompiler_jar "$VINEFLOWER_NAME" "$VINEFLOWER_URL" "$VINEFLOWER_SHA256")" || exit 1
+fi
 CFR_JAR="$(resolve_decompiler_jar "$CFR_NAME" "$CFR_URL" "$CFR_SHA256")" || exit 1
 
 if ! unzip -tqq "$JAR_PATH" >/dev/null 2>&1; then
@@ -185,15 +211,6 @@ for lib in ${LIBS[@]+"${LIBS[@]}"}; do
     fi
     ABS_LIBS+=("$(abs_dir "$(dirname -- "$lib")")/$(basename -- "$lib")")
 done
-
-# Vineflower 1.12 requires a Java 17+ runtime; CFR runs on Java 6+.
-JAVA_MAJOR="$(java -version 2>&1 | awk -F'"' '/version/ { split($2, v, "."); print (v[1] == "1") ? v[2] : v[1]; exit }')"
-JAVA_MAJOR="${JAVA_MAJOR%%[!0-9]*}"
-RUN_VINEFLOWER=1
-if [ -n "$JAVA_MAJOR" ] && [ "$JAVA_MAJOR" -lt 17 ]; then
-    echo "[WARN] Java $JAVA_MAJOR detected; Vineflower 1.12.0 needs Java 17+. Skipping Vineflower (CFR only)." >&2
-    RUN_VINEFLOWER=0
-fi
 
 OUT="$PROJ_DIR/decompiled_java"
 RAW="$OUT/raw_assets"
